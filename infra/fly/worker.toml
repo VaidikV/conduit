@@ -1,6 +1,9 @@
 # Fly.io: worker service. Consumes the queue, executes runs. No public port.
 # Deploy with (from the repo root): fly deploy --config infra/fly/worker.toml
 # Secrets (set once): fly secrets set DATABASE_URL=<neon url> --config infra/fly/worker.toml
+# Also set the secrets envelope key (without it, workflows using {{ secrets.NAME }}
+# fail with "secrets are not configured"):
+# fly secrets set CONDUIT_SECRETS_KEY=<value from ~/workspace/conduit-speedrun/secrets-key.txt> --config infra/fly/worker.toml
 app = "conduit-worker"
 primary_region = "iad"
 
