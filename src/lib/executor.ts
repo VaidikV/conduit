@@ -4,6 +4,7 @@ import {
   DEFAULT_MAX_ATTEMPTS,
   MAX_ALLOWED_ATTEMPTS,
   StepHttpError,
+  StepTimeoutError,
   isRetryable,
   retryDelayMs,
   sleep,
@@ -21,6 +22,48 @@ export interface WaitConfig {
 }
 
 export const MAX_WAIT_SECONDS = 86_400;
+
+/** Per-step time budget in seconds: 1s minimum, 1h maximum. */
+export const MAX_STEP_TIMEOUT_SECONDS = 3_600;
+/** Overall run deadline in seconds: 1s minimum, 1 day maximum. */
+export const MAX_RUN_DEADLINE_SECONDS = 86_400;
+
+/** A parallel step fans out into branches, each a list of steps. */
+export interface ParallelConfig {
+  branches: { steps: StepDefinition[] }[];
+}
+
+/** How long the parent job sleeps between join checks (seconds). */
+export const JOIN_POLL_SECONDS = 5;
+
+/** Caps keep a fan-out bounded: at most 20 branches, 50 steps each. */
+export const MAX_BRANCHES = 20;
+export const MAX_BRANCH_STEPS = 50;
+
+/**
+ * Branch steps share the step_executions ledger with main steps, under
+ * derived indices far above any main step index, so the UNIQUE
+ * (run_id, step_index) constraint still gives each branch step exactly one
+ * row. Layout: base + parallel step index * 10000 + branch * 100 + sub-step.
+ * Supports 100 parallel steps per run, 100 branches each, 100 steps each;
+ * validation caps it well below that.
+ */
+export const BRANCH_INDEX_BASE = 1_000_000;
+export const BRANCH_STEP_SPAN = 10_000;
+export const BRANCH_SPAN = 100;
+
+export function branchLedgerIndex(
+  parallelStepIndex: number,
+  branchIndex: number,
+  subStepIndex: number,
+): number {
+  return (
+    BRANCH_INDEX_BASE +
+    parallelStepIndex * BRANCH_STEP_SPAN +
+    branchIndex * BRANCH_SPAN +
+    subStepIndex
+  );
+}
 
 /** What executeRun reports back: the run finished, or it is paused on a wait. */
 export type RunOutcome =
@@ -59,9 +102,11 @@ export interface WorkflowDefinition {
   version: number;
   trigger?: { type?: string; cron?: string };
   steps?: StepDefinition[];
+  /** Overall run deadline in seconds from when execution first starts. */
+  deadlineSeconds?: number;
 }
 
-const KNOWN_NODE_TYPES = new Set(['http_request', 'wait']);
+const KNOWN_NODE_TYPES = new Set(['http_request', 'wait', 'parallel']);
 const KNOWN_TRIGGER_TYPES = new Set(['cron', 'manual', 'webhook']);
 const CONDITION_OPS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'exists']);
 const MAX_BODY_CHARS = 32_768;
@@ -82,95 +127,178 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
   if (trigger?.type !== undefined && !KNOWN_TRIGGER_TYPES.has(String(trigger.type))) {
     throw new Error(`unknown trigger type: ${String(trigger.type)}`);
   }
+  // Overall run deadline (phase 3, decision 6): seconds from when execution
+  // first starts, at most one day.
+  if (d.deadlineSeconds !== undefined) {
+    if (
+      typeof d.deadlineSeconds !== 'number' ||
+      !Number.isFinite(d.deadlineSeconds) ||
+      d.deadlineSeconds <= 0 ||
+      d.deadlineSeconds > MAX_RUN_DEADLINE_SECONDS
+    ) {
+      throw new Error(
+        `deadlineSeconds must be a number between 0 and ${MAX_RUN_DEADLINE_SECONDS}`,
+      );
+    }
+  }
   if (!Array.isArray(d.steps)) {
     throw new Error('definition.steps must be an array');
   }
-  for (let i = 0; i < d.steps.length; i++) {
-    const s = d.steps[i];
-    if (!s || typeof s !== 'object') {
-      throw new Error('each step must be an object');
-    }
+  // Step ids are unique across the whole workflow, main steps and branch
+  // steps alike: conditions address steps by id, and the ledger keys branch
+  // steps by their parent's id, so a collision would be ambiguous.
+  const allIds = new Set<string>();
+  const collectIds = (s: unknown): void => {
     const step = s as Record<string, unknown>;
-    if (typeof step.id !== 'string' || step.id.length === 0) {
-      throw new Error('each step needs a string id');
-    }
-    if (!KNOWN_NODE_TYPES.has(String(step.type))) {
-      throw new Error(`step "${step.id}": unknown node type "${String(step.type)}"`);
-    }
-    if (
-      step.config !== undefined &&
-      (typeof step.config !== 'object' || step.config === null)
-    ) {
-      throw new Error(`step "${step.id}": config must be an object`);
-    }
-    // Optional branch condition (phase 3, decision 1): { "step", "path", "op", "value" }.
-    // The referenced step must exist and come earlier: a condition can only
-    // read output that already exists when the step is reached.
-    const cond = step.if as Record<string, unknown> | undefined;
-    if (cond !== undefined) {
-      if (typeof cond !== 'object' || cond === null || Array.isArray(cond)) {
-        throw new Error(`step "${step.id}": if must be an object`);
+    if (typeof step?.id === 'string') {
+      if (allIds.has(step.id)) {
+        throw new Error(`duplicate step id: "${step.id}"`);
       }
-      if (typeof cond.step !== 'string' || cond.step.length === 0) {
-        throw new Error(`step "${step.id}": if.step must be a step id`);
+      allIds.add(step.id);
+    }
+    if (step?.type === 'parallel') {
+      const branches = (step.config as Record<string, unknown> | undefined)?.branches;
+      if (Array.isArray(branches)) {
+        for (const b of branches) {
+          const steps = (b as Record<string, unknown> | undefined)?.steps;
+          if (Array.isArray(steps)) {
+            for (const bs of steps) collectIds(bs);
+          }
+        }
       }
-      if (typeof cond.path !== 'string' || cond.path.length === 0) {
-        throw new Error(`step "${step.id}": if.path must be a non-empty string`);
-      }
-      if (!CONDITION_OPS.has(String(cond.op))) {
+    }
+  };
+  for (const s of d.steps) collectIds(s);
+
+  const earlier = new Set<string>();
+  for (const s of d.steps as StepDefinition[]) {
+    validateStep(s, earlier);
+    earlier.add(s.id);
+    // Parallel steps (phase 3, decision 4): branches are lists of steps.
+    // A branch step may read main steps that come before the parallel step,
+    // or earlier steps in its own branch. No nested parallel steps.
+    if (s.type === 'parallel') {
+      const branches = (s.config as unknown as ParallelConfig | undefined)?.branches;
+      if (!Array.isArray(branches) || branches.length === 0 || branches.length > MAX_BRANCHES) {
         throw new Error(
-          `step "${step.id}": if.op must be one of: ${[...CONDITION_OPS].join(', ')}`,
+          `step "${s.id}": config.branches must be an array of 1 to ${MAX_BRANCHES} branches`,
         );
       }
-      if (cond.op !== 'exists' && cond.value === undefined) {
-        throw new Error(`step "${step.id}": if.value is required for op "${String(cond.op)}"`);
+      for (const b of branches) {
+        const bsteps = (b as { steps?: unknown } | undefined)?.steps;
+        if (!Array.isArray(bsteps) || bsteps.length === 0 || bsteps.length > MAX_BRANCH_STEPS) {
+          throw new Error(
+            `step "${s.id}": each branch needs 1 to ${MAX_BRANCH_STEPS} steps`,
+          );
+        }
+        const branchEarlier = new Set<string>(earlier);
+        for (const bs of bsteps as StepDefinition[]) {
+          if (bs?.type === 'parallel') {
+            throw new Error(`step "${s.id}": nested parallel steps are not supported`);
+          }
+          validateStep(bs, branchEarlier);
+          branchEarlier.add(bs.id);
+        }
       }
-      const refIdx = (d.steps as Record<string, unknown>[]).findIndex(
-        (other) => (other as Record<string, unknown>).id === cond.step,
+    }
+  }
+}
+
+/**
+ * Validate one step against the set of steps that already ran before it.
+ * `earlierIds` is what its `if` condition may read: main steps so far for a
+ * main step, plus its own branch's earlier steps for a branch step.
+ */
+function validateStep(step: StepDefinition, earlierIds: Set<string>): void {
+  const s = step as unknown as Record<string, unknown>;
+  if (!s || typeof s !== 'object') {
+    throw new Error('each step must be an object');
+  }
+  if (typeof s.id !== 'string' || s.id.length === 0) {
+    throw new Error('each step needs a string id');
+  }
+  if (!KNOWN_NODE_TYPES.has(String(s.type))) {
+    throw new Error(`step "${s.id}": unknown node type "${String(s.type)}"`);
+  }
+  if (s.config !== undefined && (typeof s.config !== 'object' || s.config === null)) {
+    throw new Error(`step "${s.id}": config must be an object`);
+  }
+  // Optional branch condition (phase 3, decision 1): { "step", "path", "op", "value" }.
+  // The referenced step must already have run: a condition can only read
+  // output that exists when the step is reached.
+  const cond = s.if as Record<string, unknown> | undefined;
+  if (cond !== undefined) {
+    if (typeof cond !== 'object' || cond === null || Array.isArray(cond)) {
+      throw new Error(`step "${s.id}": if must be an object`);
+    }
+    if (typeof cond.step !== 'string' || cond.step.length === 0) {
+      throw new Error(`step "${s.id}": if.step must be a step id`);
+    }
+    if (typeof cond.path !== 'string' || cond.path.length === 0) {
+      throw new Error(`step "${s.id}": if.path must be a non-empty string`);
+    }
+    if (!CONDITION_OPS.has(String(cond.op))) {
+      throw new Error(
+        `step "${s.id}": if.op must be one of: ${[...CONDITION_OPS].join(', ')}`,
       );
-      if (refIdx === -1) {
-        throw new Error(`step "${step.id}": if.step "${String(cond.step)}" does not exist`);
-      }
-      if (refIdx >= i) {
-        throw new Error(
-          `step "${step.id}": if.step "${String(cond.step)}" must come before this step`,
-        );
-      }
     }
-    // Wait steps (phase 3, decision 3): config.seconds must be a positive
-    // number, at most one day. No upper bound on usefulness, but a bound
-    // keeps a typo (seconds: 999999999) from parking a run for decades.
-    if (step.type === 'wait') {
-      const seconds = (step.config as Record<string, unknown> | undefined)?.seconds;
-      if (
-        typeof seconds !== 'number' ||
-        !Number.isFinite(seconds) ||
-        seconds <= 0 ||
-        seconds > MAX_WAIT_SECONDS
-      ) {
-        throw new Error(
-          `step "${step.id}": config.seconds must be a number between 0 and ${MAX_WAIT_SECONDS}`,
-        );
-      }
+    if (cond.op !== 'exists' && cond.value === undefined) {
+      throw new Error(`step "${s.id}": if.value is required for op "${String(cond.op)}"`);
     }
-    // Optional retry policy: { "maxAttempts": 3 }. Bounds keep one step from
-    // wedging a worker: at least 1 (no retries), at most 10.
-    const retry = (step.config as Record<string, unknown> | undefined)?.retry;
-    if (retry !== undefined) {
-      if (typeof retry !== 'object' || retry === null || Array.isArray(retry)) {
-        throw new Error(`step "${step.id}": config.retry must be an object`);
-      }
-      const ma = (retry as Record<string, unknown>).maxAttempts;
-      if (
-        ma !== undefined &&
-        (!Number.isInteger(ma) ||
-          (ma as number) < 1 ||
-          (ma as number) > MAX_ALLOWED_ATTEMPTS)
-      ) {
-        throw new Error(
-          `step "${step.id}": config.retry.maxAttempts must be an integer between 1 and ${MAX_ALLOWED_ATTEMPTS}`,
-        );
-      }
+    if (!earlierIds.has(cond.step as string)) {
+      throw new Error(
+        `step "${s.id}": if.step "${String(cond.step)}" must be an earlier step`,
+      );
+    }
+  }
+  // Wait steps (phase 3, decision 3): config.seconds must be a positive
+  // number, at most one day. No upper bound on usefulness, but a bound
+  // keeps a typo (seconds: 999999999) from parking a run for decades.
+  if (s.type === 'wait') {
+    const seconds = (s.config as Record<string, unknown> | undefined)?.seconds;
+    if (
+      typeof seconds !== 'number' ||
+      !Number.isFinite(seconds) ||
+      seconds <= 0 ||
+      seconds > MAX_WAIT_SECONDS
+    ) {
+      throw new Error(
+        `step "${s.id}": config.seconds must be a number between 0 and ${MAX_WAIT_SECONDS}`,
+      );
+    }
+  }
+  // Per-step time budget (phase 3, decision 6): the total wall time for
+  // the step, all attempts included. Bounds the whole step, not one try.
+  const timeoutSeconds = (s.config as Record<string, unknown> | undefined)?.timeoutSeconds;
+  if (timeoutSeconds !== undefined) {
+    if (
+      typeof timeoutSeconds !== 'number' ||
+      !Number.isFinite(timeoutSeconds) ||
+      timeoutSeconds <= 0 ||
+      timeoutSeconds > MAX_STEP_TIMEOUT_SECONDS
+    ) {
+      throw new Error(
+        `step "${s.id}": config.timeoutSeconds must be a number between 0 and ${MAX_STEP_TIMEOUT_SECONDS}`,
+      );
+    }
+  }
+  // Optional retry policy: { "maxAttempts": 3 }. Bounds keep one step from
+  // wedging a worker: at least 1 (no retries), at most 10.
+  const retry = (s.config as Record<string, unknown> | undefined)?.retry;
+  if (retry !== undefined) {
+    if (typeof retry !== 'object' || retry === null || Array.isArray(retry)) {
+      throw new Error(`step "${s.id}": config.retry must be an object`);
+    }
+    const ma = (retry as Record<string, unknown>).maxAttempts;
+    if (
+      ma !== undefined &&
+      (!Number.isInteger(ma) ||
+        (ma as number) < 1 ||
+        (ma as number) > MAX_ALLOWED_ATTEMPTS)
+    ) {
+      throw new Error(
+        `step "${s.id}": config.retry.maxAttempts must be an integer between 1 and ${MAX_ALLOWED_ATTEMPTS}`,
+      );
     }
   }
 }
@@ -236,6 +364,74 @@ export async function scheduleRun(
     throw err;
   } finally {
     if (managed) c.release();
+  }
+}
+
+export interface TriggerResult {
+  runId: string;
+  /** Null when deduped: the original run (and its job) already exists. */
+  jobId: string | null;
+  deduped: boolean;
+}
+
+/**
+ * Start a run from an inbound webhook delivery, deduplicated by event id.
+ *
+ * With no event id there is nothing to dedupe on, so every delivery starts
+ * a run. With one, the run and its dedupe record are created in one
+ * transaction: a retried delivery finds the existing record, rolls its own
+ * run back, and returns the original run instead of starting a second one.
+ * Two racing deliveries with the same event id serialize on the unique
+ * (workflow_id, event_id) key, so exactly one run survives.
+ */
+export async function triggerWorkflow(opts: {
+  workflowId: string;
+  workflowName: string;
+  eventId?: string;
+  input?: unknown;
+}): Promise<TriggerResult> {
+  if (opts.eventId === undefined) {
+    const { runId, jobId } = await scheduleRun({
+      workflowId: opts.workflowId,
+      workflowName: opts.workflowName,
+      trigger: 'webhook',
+      input: opts.input ?? {},
+    });
+    return { runId, jobId, deduped: false };
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { runId, jobId } = await scheduleRun(
+      {
+        workflowId: opts.workflowId,
+        workflowName: opts.workflowName,
+        trigger: 'webhook',
+        input: opts.input ?? {},
+      },
+      client,
+    );
+    const { rows: drows } = await client.query(
+      `INSERT INTO webhook_deliveries (workflow_id, event_id, run_id)
+       VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING run_id`,
+      [opts.workflowId, opts.eventId, runId],
+    );
+    if (drows.length === 0) {
+      await client.query('ROLLBACK');
+      const { rows: erows } = await pool.query(
+        `SELECT run_id FROM webhook_deliveries WHERE workflow_id = $1 AND event_id = $2`,
+        [opts.workflowId, opts.eventId],
+      );
+      return { runId: erows[0].run_id as string, jobId: null, deduped: true };
+    }
+    await client.query('COMMIT');
+    await pool.query(`SELECT pg_notify('jobs', 'default')`);
+    return { runId, jobId, deduped: false };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
   }
 }
 
@@ -313,10 +509,15 @@ export function evaluateCondition(
  * run_at in the future, and returns a 'waiting' outcome. The worker then
  * moves on without finishing the job, and the queue's poll (or a bell)
  * picks the job up when it is due. The run stays 'running' throughout.
+ *
+ * Parallel (phase 3, decision 4): a `parallel` step fans out into child
+ * jobs (one per branch) and polls a durable join row in parallel_joins,
+ * requeueing the parent job a few seconds out between checks, until every
+ * branch has counted itself in or one has failed.
  */
 export async function executeRun(runId: string): Promise<RunOutcome> {
   const { rows } = await pool.query(
-    `SELECT r.id, r.status, w.definition
+    `SELECT r.id, r.status, r.deadline_at, w.definition
      FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
      WHERE r.id = $1`,
     [runId],
@@ -329,6 +530,27 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
   }
   const def = rows[0].definition as unknown;
   validateDefinition(def);
+
+  // Run deadline (phase 3, decision 6): set once, when execution first
+  // starts, from the definition's deadlineSeconds. Queue time does not
+  // count; the clock starts when the run starts running. Stored on the run
+  // so the reaper can enforce it for jobs stuck past it.
+  let runDeadline: number | undefined;
+  const deadlineSeconds = (def as WorkflowDefinition).deadlineSeconds;
+  if (deadlineSeconds !== undefined) {
+    if (rows[0].deadline_at === null) {
+      const { rows: drows } = await pool.query(
+        `UPDATE workflow_runs
+         SET deadline_at = now() + make_interval(secs => $2)
+         WHERE id = $1 AND deadline_at IS NULL
+         RETURNING deadline_at`,
+        [runId, deadlineSeconds],
+      );
+      runDeadline = new Date(drows[0].deadline_at as string).getTime();
+    } else {
+      runDeadline = new Date(rows[0].deadline_at as string).getTime();
+    }
+  }
 
   // Prior step outputs, read from the ledger (not memory): on resume, the
   // steps that already succeeded did so in an earlier life, and conditions
@@ -346,55 +568,340 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
 
   for (let i = 0; i < (def.steps ?? []).length; i++) {
     const step = (def.steps as StepDefinition[])[i];
-    // Branching: a false condition records the step as skipped and moves on.
-    // The skip is a ledger row, not an absence, so resume, replay, and the
-    // API all see the decision. A skipped receipt is final for its step id,
-    // like a succeeded one: changing the condition text does not invalidate
-    // it (change the step id to force a re-evaluation).
-    if (step.if !== undefined && !evaluateCondition(step.if, outputs)) {
+    // The run deadline is checked before every step: no step starts once
+    // the run is out of time. The step itself enforces the earlier of its
+    // own timeout and this deadline while it runs. The timeout is recorded
+    // on the step that never got to run, so the ledger shows the reason
+    // instead of a bare failed run.
+    if (runDeadline !== undefined && Date.now() > runDeadline) {
+      const message = `run deadline exceeded after ${deadlineSeconds}s (step "${step.id}" never started)`;
       await pool.query(
-        `INSERT INTO step_executions (run_id, step_id, step_index, input, status, started_at, finished_at)
-         VALUES ($1, $2, $3, $4, 'skipped', now(), now())
+        `INSERT INTO step_executions (run_id, step_id, step_index, input, status, error, started_at, finished_at)
+         VALUES ($1, $2, $3, $4, 'failed', $5, now(), now())
          ON CONFLICT (run_id, step_index) DO UPDATE
            SET step_id = EXCLUDED.step_id,
-               status = 'skipped',
+               status = 'failed',
                input = EXCLUDED.input,
-               output = NULL,
-               error = NULL,
-               started_at = now(),
+               error = EXCLUDED.error,
                finished_at = now()
-           WHERE step_executions.status NOT IN ('succeeded', 'skipped')
-              OR step_executions.step_id <> EXCLUDED.step_id`,
-        [runId, step.id, i, JSON.stringify(step.config ?? {})],
+           WHERE step_executions.status NOT IN ('succeeded', 'skipped')`,
+        [runId, step.id, i, JSON.stringify(step.config ?? {}), message],
       );
-      continue;
+      await pool.query(
+        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+        [runId],
+      );
+      throw new StepTimeoutError(message);
     }
-    // Wait steps pause the run durably instead of sleeping in the worker.
-    // runWaitStep returns a 'waiting' outcome when it requeues the job
-    // (executeRun returns it at once), or null when the wait was already
-    // recorded and this is the resume after it elapsed.
-    if (step.type === 'wait') {
-      const outcome = await runWaitStep(runId, i, step, outputs);
+    if (step.type === 'parallel') {
+      const outcome = await runParallelStep(runId, i, step, outputs, runDeadline);
       if (outcome !== null) return outcome;
       continue;
     }
-    const maxAttempts = maxAttemptsFor(step);
-    // Retry loop. Each iteration claims the ledger row: insert it fresh, or
-    // reset a stale one left by an earlier attempt. If the row is already
-    // succeeded for the same step id, the WHERE clause matches nothing and
-    // we get zero rows back: the step is done, skip it without re-firing.
-    // A succeeded row with a *different* step id means the definition
-    // changed mid-run, so the old receipt is for a different step and we
-    // re-run.
-    //
-    // The attempt number comes from the ledger row (RETURNING attempt), not
-    // from a local counter, so a worker that crashes mid-backoff and resumes
-    // still honors the same attempt budget: the ledger is the source of
-    // truth, not memory.
-    for (;;) {
+    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline);
+    if (outcome !== 'done' && outcome !== 'skipped') return outcome;
+  }
+
+  await pool.query(
+    `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`,
+    [runId],
+  );
+  return { kind: 'completed' };
+}
+
+/**
+ * Execute one non-parallel step: its `if` condition, its wait behavior, or
+ * its retry loop. Shared by the main flow and by parallel branches, which
+ * is what makes a branch step behave exactly like a main step (same claim,
+ * same retries, same receipts), just under a derived ledger index.
+ * Returns 'done' or 'skipped', or a 'waiting' outcome when a wait step
+ * requeued the job. Throws when the step fails its whole attempt budget.
+ */
+async function executeOneStep(
+  runId: string,
+  step: StepDefinition,
+  ledgerIndex: number,
+  outputs: Map<string, unknown>,
+  isBranch = false,
+  runDeadline?: number,
+): Promise<'done' | 'skipped' | RunOutcome> {
+  // The step's effective deadline is the earlier of its own timeout and
+  // the run deadline. Both bound total wall time, all attempts included.
+  // A timeout is a budget failure, never retried (see StepTimeoutError).
+  const timeoutSeconds = (step.config as Record<string, unknown> | undefined)
+    ?.timeoutSeconds as number | undefined;
+  const stepDeadline =
+    timeoutSeconds !== undefined ? Date.now() + timeoutSeconds * 1000 : undefined;
+  const deadline =
+    stepDeadline !== undefined && runDeadline !== undefined
+      ? Math.min(stepDeadline, runDeadline)
+      : (stepDeadline ?? runDeadline);
+  const deadlineLabel =
+    deadline === runDeadline && runDeadline !== undefined
+      ? 'run deadline'
+      : 'step timeout';
+  // Branching: a false condition records the step as skipped and moves on.
+  // The skip is a ledger row, not an absence, so resume, replay, and the
+  // API all see the decision. A skipped receipt is final for its step id,
+  // like a succeeded one: changing the condition text does not invalidate
+  // it (change the step id to force a re-evaluation).
+  if (step.if !== undefined && !evaluateCondition(step.if, outputs)) {
+    await pool.query(
+      `INSERT INTO step_executions (run_id, step_id, step_index, input, status, started_at, finished_at)
+       VALUES ($1, $2, $3, $4, 'skipped', now(), now())
+       ON CONFLICT (run_id, step_index) DO UPDATE
+         SET step_id = EXCLUDED.step_id,
+             status = 'skipped',
+             input = EXCLUDED.input,
+             output = NULL,
+             error = NULL,
+             started_at = now(),
+             finished_at = now()
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+            OR step_executions.step_id <> EXCLUDED.step_id`,
+      [runId, step.id, ledgerIndex, JSON.stringify(step.config ?? {})],
+    );
+    return 'skipped';
+  }
+  // Wait steps pause the run durably instead of sleeping in the worker.
+  // runWaitStep returns a 'waiting' outcome when it requeues the job
+  // (the caller returns it at once), or null when the wait was already
+  // recorded and this is the resume after it elapsed. A wait that would
+  // end past the deadline times out instead of starting.
+  if (step.type === 'wait') {
+    const outcome = await runWaitStep(runId, ledgerIndex, step, outputs, deadline, deadlineLabel, isBranch);
+    if (outcome !== null) return outcome;
+    return 'done';
+  }
+  const maxAttempts = maxAttemptsFor(step);
+  // Retry loop. Each iteration claims the ledger row: insert it fresh, or
+  // reset a stale one left by an earlier attempt. If the row is already
+  // succeeded for the same step id, the WHERE clause matches nothing and
+  // we get zero rows back: the step is done, skip it without re-firing.
+  // A succeeded row with a *different* step id means the definition
+  // changed mid-run, so the old receipt is for a different step and we
+  // re-run.
+  //
+  // The attempt number comes from the ledger row (RETURNING attempt), not
+  // from a local counter, so a worker that crashes mid-backoff and resumes
+  // still honors the same attempt budget: the ledger is the source of
+  // truth, not memory.
+  for (;;) {
+    const { rows: srows } = await pool.query(
+      `INSERT INTO step_executions (run_id, step_id, step_index, input)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (run_id, step_index) DO UPDATE
+         SET step_id = EXCLUDED.step_id,
+             status = 'running',
+             attempt = step_executions.attempt + 1,
+             input = EXCLUDED.input,
+             output = NULL,
+             error = NULL,
+             started_at = now(),
+             finished_at = NULL
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+            OR step_executions.step_id <> EXCLUDED.step_id
+       RETURNING id, attempt`,
+      [runId, step.id, ledgerIndex, JSON.stringify(step.config ?? {})],
+    );
+    if (srows.length === 0) {
+      return 'done'; // Already succeeded or skipped. Never re-fire a completed step.
+    }
+    const stepExecId = srows[0].id as string;
+    const attempt = srows[0].attempt as number;
+    // Out of time before this attempt starts: the step fails as a timeout,
+    // with no further tries and no backoff sleep.
+    if (deadline !== undefined && Date.now() > deadline) {
+      const message = `${deadlineLabel} exceeded for step "${step.id}"`;
+      await pool.query(
+        `UPDATE step_executions
+         SET status = 'failed', error = $2, finished_at = now()
+         WHERE id = $1`,
+        [stepExecId, message],
+      );
+      if (!isBranch) {
+        await pool.query(
+          `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+          [runId],
+        );
+      }
+      throw new StepTimeoutError(message);
+    }
+    try {
+      const output = await runStep(runId, ledgerIndex, step, deadline);
+      await pool.query(
+        `UPDATE step_executions
+         SET status = 'succeeded', output = $2, finished_at = now()
+         WHERE id = $1`,
+        [stepExecId, JSON.stringify(output)],
+      );
+      outputs.set(step.id, output);
+      return 'done';
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const giveUp = attempt >= maxAttempts || !isRetryable(err);
+      // Record the failed attempt before deciding. If the worker crashes
+      // during the backoff sleep below, resume finds a 'failed' row and
+      // re-claims it: the retry is not lost, and the attempt was counted.
+      await pool.query(
+        `UPDATE step_executions
+         SET status = 'failed', error = $2, finished_at = now()
+         WHERE id = $1`,
+        [
+          stepExecId,
+          giveUp
+            ? message
+            : `${message} (attempt ${attempt}/${maxAttempts}, retrying)`,
+        ],
+      );
+      if (giveUp) {
+        // A main step failing fails the run at once. A branch step failing
+        // does not: the join barrier owns that decision, and the parent
+        // fails the run (and the parallel step) when it polls the join.
+        // If a branch marked the run failed directly, the parent's resume
+        // would see a finished run and return before ever processing the
+        // failed join, leaving the parallel step stuck at 'running'.
+        if (!isBranch) {
+          await pool.query(
+            `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+            [runId],
+          );
+        }
+        throw new Error(
+          `step "${step.id}" failed after ${attempt} attempt(s): ${message}`,
+        );
+      }
+      // Do not sleep past the deadline: if the next attempt could not
+      // start in time, the step times out now instead of after a useless
+      // backoff. The failed attempt is already recorded above.
+      const delay = retryDelayMs(err, attempt);
+      if (deadline !== undefined && Date.now() + delay > deadline) {
+        const message = `${deadlineLabel} exceeded for step "${step.id}"`;
+        await pool.query(
+          `UPDATE step_executions
+           SET status = 'failed', error = $2, finished_at = now()
+           WHERE id = $1`,
+          [stepExecId, message],
+        );
+        if (!isBranch) {
+          await pool.query(
+            `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+            [runId],
+          );
+        }
+        throw new StepTimeoutError(message);
+      }
+      await sleep(delay);
+    }
+  }
+}
+
+/**
+ * Requeue the live job currently executing this run (if any) with a future
+ * run_at. Used by wait steps and by the parallel join poll. Returns false
+ * when no live job exists, which is how the caller knows to fall back.
+ * Takes an optional client so the requeue can join the caller's transaction.
+ */
+async function requeueJobForRun(
+  runId: string,
+  runAt: Date,
+  client?: PoolClient,
+): Promise<boolean> {
+  const c = client ?? pool;
+  const { rowCount } = await c.query(
+    `UPDATE jobs
+     SET status = 'queued',
+         claimed_by = NULL,
+         claimed_at = NULL,
+         lease_expires_at = NULL,
+         run_at = $2,
+         updated_at = now()
+     WHERE id = (
+       SELECT id FROM jobs
+       WHERE payload->>'runId' = $1 AND status IN ('claimed', 'running')
+       ORDER BY created_at DESC LIMIT 1
+     )`,
+    [runId, runAt],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/**
+ * Execute a `parallel` step: fan out into child jobs, then join.
+ *
+ * First encounter: one transaction claims the step row, creates the join
+ * barrier, enqueues one child job per branch, and requeues the parent job
+ * a few seconds out. The parent then returns 'waiting' and the worker
+ * moves on; the children run on any worker, each recording its branch
+ * steps in the ledger under derived indices.
+ *
+ * Later encounters (the parent job resumed after its short sleep): read
+ * the join row. Still waiting means requeue again. Succeeded means mark
+ * the step succeeded with a branch summary and continue the run. Failed
+ * (any branch failed) means mark the step failed, fail the run, and throw.
+ * Branches are not cancelled when one fails: they finish on their own and
+ * their results stay in the ledger, but the run fails as soon as the first
+ * failure is known, it does not wait for the rest.
+ */
+async function runParallelStep(
+  runId: string,
+  stepIndex: number,
+  step: StepDefinition,
+  outputs: Map<string, unknown>,
+  runDeadline?: number,
+): Promise<RunOutcome | null> {
+  const branches = (step.config as unknown as ParallelConfig).branches;
+  const { rows: jrows } = await pool.query(
+    `SELECT branch_count, succeeded_count, failed_count, status FROM parallel_joins
+     WHERE run_id = $1 AND step_index = $2`,
+    [runId, stepIndex],
+  );
+  // The step's own timeout is measured from when its ledger row started
+  // (the fan-out). The run deadline is checked here too, since a join can
+  // sit for many polls and the loop's pre-step check only runs once.
+  const timeoutSeconds = (step.config as Record<string, unknown> | undefined)
+    ?.timeoutSeconds as number | undefined;
+  const failTimeout = async (message: string): Promise<never> => {
+    await pool.query(
+      `UPDATE step_executions
+       SET status = 'failed', error = $2, finished_at = now()
+       WHERE run_id = $1 AND step_index = $3`,
+      [runId, message, stepIndex],
+    );
+    await pool.query(
+      `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+      [runId],
+    );
+    throw new StepTimeoutError(message);
+  };
+  if (jrows.length > 0 && jrows[0].status === 'waiting') {
+    if (runDeadline !== undefined && Date.now() > runDeadline) {
+      await failTimeout(`run deadline exceeded for parallel step "${step.id}"`);
+    }
+    if (timeoutSeconds !== undefined) {
       const { rows: srows } = await pool.query(
-        `INSERT INTO step_executions (run_id, step_id, step_index, input)
-         VALUES ($1, $2, $3, $4)
+        `SELECT started_at FROM step_executions WHERE run_id = $1 AND step_index = $2`,
+        [runId, stepIndex],
+      );
+      const startedAt = srows[0]?.started_at as string | undefined;
+      if (
+        startedAt !== undefined &&
+        Date.now() - new Date(startedAt).getTime() > timeoutSeconds * 1000
+      ) {
+        await failTimeout(
+          `step timeout exceeded for parallel step "${step.id}" after ${timeoutSeconds}s`,
+        );
+      }
+    }
+  }
+  if (jrows.length === 0) {
+    const resumeAt = new Date(Date.now() + JOIN_POLL_SECONDS * 1000);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO step_executions (run_id, step_id, step_index, input, status, started_at)
+         VALUES ($1, $2, $3, $4, 'running', now())
          ON CONFLICT (run_id, step_index) DO UPDATE
            SET step_id = EXCLUDED.step_id,
                status = 'running',
@@ -405,61 +912,177 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
                started_at = now(),
                finished_at = NULL
            WHERE step_executions.status NOT IN ('succeeded', 'skipped')
-              OR step_executions.step_id <> EXCLUDED.step_id
-         RETURNING id, attempt`,
-        [runId, step.id, i, JSON.stringify(step.config ?? {})],
+              OR step_executions.step_id <> EXCLUDED.step_id`,
+        [runId, step.id, stepIndex, JSON.stringify(step.config ?? {})],
       );
-      if (srows.length === 0) {
-        break; // Already succeeded or skipped. Never re-fire a completed step.
-      }
-      const stepExecId = srows[0].id as string;
-      const attempt = srows[0].attempt as number;
-      try {
-        const output = await runStep(runId, i, step);
-        await pool.query(
-          `UPDATE step_executions
-           SET status = 'succeeded', output = $2, finished_at = now()
-           WHERE id = $1`,
-          [stepExecId, JSON.stringify(output)],
-        );
-        outputs.set(step.id, output);
-        break;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        const giveUp = attempt >= maxAttempts || !isRetryable(err);
-        // Record the failed attempt before deciding. If the worker crashes
-        // during the backoff sleep below, resume finds a 'failed' row and
-        // re-claims it: the retry is not lost, and the attempt was counted.
-        await pool.query(
-          `UPDATE step_executions
-           SET status = 'failed', error = $2, finished_at = now()
-           WHERE id = $1`,
+      await client.query(
+        `INSERT INTO parallel_joins (run_id, step_index, step_id, branch_count)
+         VALUES ($1, $2, $3, $4)`,
+        [runId, stepIndex, step.id, branches.length],
+      );
+      for (let b = 0; b < branches.length; b++) {
+        await client.query(
+          `INSERT INTO jobs (queue, kind, payload, max_attempts)
+           VALUES ('default', 'branch_run', $1, 3)`,
           [
-            stepExecId,
-            giveUp
-              ? message
-              : `${message} (attempt ${attempt}/${maxAttempts}, retrying)`,
+            JSON.stringify({
+              runId,
+              stepIndex,
+              stepId: step.id,
+              branchIndex: b,
+              steps: branches[b].steps,
+            }),
           ],
         );
-        if (giveUp) {
-          await pool.query(
-            `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
-            [runId],
-          );
-          throw new Error(
-            `step "${step.id}" failed after ${attempt} attempt(s): ${message}`,
-          );
-        }
-        await sleep(retryDelayMs(err, attempt));
       }
+      await requeueJobForRun(runId, resumeAt, client);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
+    // Wake workers for the child jobs, which are due now.
+    await pool.query(`SELECT pg_notify('jobs', 'default')`);
+    return { kind: 'waiting', resumeAt };
   }
-
+  const join = jrows[0];
+  if (join.status === 'waiting') {
+    const resumeAt = new Date(Date.now() + JOIN_POLL_SECONDS * 1000);
+    await requeueJobForRun(runId, resumeAt);
+    return { kind: 'waiting', resumeAt };
+  }
+  if (join.status === 'succeeded') {
+    const output = {
+      branches: join.branch_count as number,
+      succeeded: join.succeeded_count as number,
+    };
+    await pool.query(
+      `UPDATE step_executions
+       SET status = 'succeeded', output = $2, finished_at = now()
+       WHERE run_id = $1 AND step_index = $3`,
+      [runId, JSON.stringify(output), stepIndex],
+    );
+    outputs.set(step.id, output);
+    return null;
+  }
   await pool.query(
-    `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`,
+    `UPDATE step_executions
+     SET status = 'failed', error = $2, finished_at = now()
+     WHERE run_id = $1 AND step_index = $3`,
+    [runId, `parallel step "${step.id}": a branch failed`, stepIndex],
+  );
+  await pool.query(
+    `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
     [runId],
   );
-  return { kind: 'completed' };
+  throw new Error(`step "${step.id}" failed: a parallel branch failed`);
+}
+
+/**
+ * Execute one branch of a parallel step, as a child job. Branch steps run
+ * in order through the same executeOneStep as main steps, so they get the
+ * same conditions, waits, retries, and receipts, under derived ledger
+ * indices. The branch's outputs start from every succeeded step of the run
+ * so far, which is how a branch condition can read a main step that ran
+ * before the parallel step.
+ *
+ * On success the branch counts itself into the join barrier; on failure it
+ * counts itself as failed and re-throws, so the worker marks the child job
+ * failed. A wait inside a branch propagates its 'waiting' outcome, which
+ * requeues the branch job exactly like a main wait requeues the run job.
+ */
+export async function executeBranch(opts: {
+  runId: string;
+  stepIndex: number;
+  stepId: string;
+  branchIndex: number;
+  steps: StepDefinition[];
+}): Promise<RunOutcome> {
+  const { runId, stepIndex, branchIndex, steps } = opts;
+  const outputs = new Map<string, unknown>();
+  const { rows: orows } = await pool.query(
+    `SELECT step_id, output FROM step_executions
+     WHERE run_id = $1 AND status = 'succeeded'`,
+    [runId],
+  );
+  for (const o of orows) {
+    outputs.set(o.step_id as string, o.output as unknown);
+  }
+  // The run deadline bounds branch steps too: load it from the run row.
+  const { rows: drows } = await pool.query(
+    `SELECT deadline_at FROM workflow_runs WHERE id = $1`,
+    [runId],
+  );
+  const runDeadline =
+    drows[0]?.deadline_at === null || drows[0]?.deadline_at === undefined
+      ? undefined
+      : new Date(drows[0].deadline_at as string).getTime();
+  try {
+    for (let j = 0; j < steps.length; j++) {
+      const outcome = await executeOneStep(
+        runId,
+        steps[j],
+        branchLedgerIndex(stepIndex, branchIndex, j),
+        outputs,
+        true,
+        runDeadline,
+      );
+      if (outcome !== 'done' && outcome !== 'skipped') return outcome;
+    }
+    await recordBranchOutcome(runId, stepIndex, true);
+    return { kind: 'completed' };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await recordBranchOutcome(runId, stepIndex, false);
+    throw new Error(`branch ${branchIndex} of "${opts.stepId}" failed: ${message}`);
+  }
+}
+
+/**
+ * Count one branch into the join barrier, atomically. A failure flips the
+ * join to 'failed' at once (fail fast); a success flips it to 'succeeded'
+ * only when it completes the join and no branch has failed. The SET
+ * expressions read the pre-update counts, so concurrent finishers cannot
+ * double-count or overwrite a failure with a success.
+ *
+ * When this update makes the join terminal, wake the parent job at once:
+ * set its run_at to now and ring the bell. Without this, the parent would
+ * sit until the worker's 30s poll noticed its 5s requeue had come due,
+ * and fail-fast would be fast in name only.
+ */
+async function recordBranchOutcome(
+  runId: string,
+  stepIndex: number,
+  ok: boolean,
+): Promise<void> {
+  const { rows } = await pool.query(
+    `UPDATE parallel_joins SET
+       succeeded_count = succeeded_count + $3,
+       failed_count = failed_count + $4,
+       status = CASE
+         WHEN $4 = 1 THEN 'failed'
+         WHEN status = 'waiting' AND succeeded_count + $3 + failed_count = branch_count THEN 'succeeded'
+         ELSE status
+       END,
+       finished_at = CASE
+         WHEN $4 = 1 THEN now()
+         WHEN status = 'waiting' AND succeeded_count + $3 + failed_count = branch_count THEN now()
+         ELSE finished_at
+       END
+     WHERE run_id = $1 AND step_index = $2
+     RETURNING status`,
+    [runId, stepIndex, ok ? 1 : 0, ok ? 0 : 1],
+  );
+  if (rows.length > 0 && rows[0].status !== 'waiting') {
+    await pool.query(
+      `UPDATE jobs SET run_at = now(), updated_at = now()
+       WHERE kind = 'workflow_run' AND status = 'queued' AND payload->>'runId' = $1`,
+      [runId],
+    );
+    await pool.query(`SELECT pg_notify('jobs', 'default')`);
+  }
 }
 
 /**
@@ -485,10 +1108,41 @@ async function runWaitStep(
   stepIndex: number,
   step: StepDefinition,
   outputs: Map<string, unknown>,
+  deadline?: number,
+  deadlineLabel?: string,
+  isBranch = false,
 ): Promise<RunOutcome | null> {
   const seconds = (step.config as unknown as WaitConfig).seconds;
   const resumeAt = new Date(Date.now() + seconds * 1000);
   const output = { waitedSeconds: seconds, resumeAt: resumeAt.toISOString() };
+
+  // A wait that would end past the deadline never starts: it times out now
+  // instead of parking the run past its budget. The step is recorded failed
+  // with the timeout reason, like any other timed-out step.
+  if (deadline !== undefined && resumeAt.getTime() > deadline) {
+    const message = `${deadlineLabel ?? 'step timeout'} exceeded for step "${step.id}": wait of ${seconds}s would end past the deadline`;
+    await pool.query(
+      `INSERT INTO step_executions (run_id, step_id, step_index, input, status, error, started_at, finished_at)
+       VALUES ($1, $2, $3, $4, 'failed', $5, now(), now())
+       ON CONFLICT (run_id, step_index) DO UPDATE
+         SET step_id = EXCLUDED.step_id,
+             status = 'failed',
+             input = EXCLUDED.input,
+             error = EXCLUDED.error,
+             finished_at = now()
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped')`,
+      [runId, step.id, stepIndex, JSON.stringify(step.config ?? {}), message],
+    );
+    // A main wait timing out fails the run; a branch wait only fails the
+    // branch, and the join barrier fails the run when the parent polls it.
+    if (!isBranch) {
+      await pool.query(
+        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+        [runId],
+      );
+    }
+    throw new StepTimeoutError(message);
+  }
 
   const { rows: jrows } = await pool.query(
     `SELECT id FROM jobs
@@ -518,7 +1172,6 @@ async function runWaitStep(
     return null;
   }
 
-  const jobId = jrows[0].id as string;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -543,17 +1196,7 @@ async function runWaitStep(
       await client.query('ROLLBACK');
       return null;
     }
-    await client.query(
-      `UPDATE jobs
-       SET status = 'queued',
-           claimed_by = NULL,
-           claimed_at = NULL,
-           lease_expires_at = NULL,
-           run_at = $2,
-           updated_at = now()
-       WHERE id = $1`,
-      [jobId, resumeAt],
-    );
+    await requeueJobForRun(runId, resumeAt, client);
     await client.query('COMMIT');
     return { kind: 'waiting', resumeAt };
   } catch (err) {
@@ -564,7 +1207,12 @@ async function runWaitStep(
   }
 }
 
-async function runStep(runId: string, stepIndex: number, step: StepDefinition): Promise<unknown> {
+async function runStep(
+  runId: string,
+  stepIndex: number,
+  step: StepDefinition,
+  abortAt?: number,
+): Promise<unknown> {
   switch (step.type) {
     case 'http_request':
       return runHttpRequest(
@@ -572,6 +1220,7 @@ async function runStep(runId: string, stepIndex: number, step: StepDefinition): 
         stepIndex,
         step.id,
         (step.config ?? {}) as unknown as HttpRequestConfig,
+        abortAt,
       );
     default:
       // Unreachable: validateDefinition rejects unknown types first.
@@ -585,6 +1234,7 @@ async function runHttpRequest(
   stepIndex: number,
   stepId: string,
   config: HttpRequestConfig,
+  abortAt?: number,
 ): Promise<unknown> {
   const url = config.url;
   if (!url || typeof url !== 'string') {
@@ -615,14 +1265,38 @@ async function runHttpRequest(
 
   const started = Date.now();
   let res: Response;
+  // The fetch aborts at the earlier of its own per-attempt timeout and the
+  // step/run deadline (when one is set), so a hung request cannot outlive
+  // its budget. Which abort fired is told apart below by the clock.
+  const fetchSignal = AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const signal =
+    abortAt !== undefined
+      ? AbortSignal.any([fetchSignal, AbortSignal.timeout(Math.max(0, abortAt - Date.now()))])
+      : fetchSignal;
   try {
     res = await fetch(url, {
       method,
       headers,
       body,
-      signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+      signal,
     });
   } catch (err) {
+    // An abort at (or just past) the deadline is a timeout, not a network
+    // error: it is never retried and it is reported as a timeout. Note the
+    // reason is a TimeoutError, not an AbortError, when the abort came from
+    // AbortSignal.timeout, so both names are accepted. The clock guard
+    // keeps a shorter per-attempt timeout from being misread as a deadline
+    // timeout: the per-attempt abort fires before the deadline.
+    if (
+      abortAt !== undefined &&
+      err instanceof Error &&
+      (err.name === 'AbortError' || err.name === 'TimeoutError') &&
+      Date.now() >= abortAt - 100
+    ) {
+      throw new StepTimeoutError(
+        `http_request "${stepId}": timed out (step timeout or run deadline)`,
+      );
+    }
     // No response at all: network error, DNS failure, or timeout.
     // Always retryable; StepHttpError with no status says so.
     throw new StepHttpError(

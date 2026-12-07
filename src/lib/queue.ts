@@ -226,6 +226,7 @@ export interface ReapResult {
   requeued: string[];
   dead: string[];
   queuesNotified: string[];
+  timedOut: string[];
 }
 
 /**
@@ -254,7 +255,7 @@ export interface ReapResult {
  * reapers racing would converge on the same outcome.
  */
 export async function reapExpiredJobs(): Promise<ReapResult> {
-  const empty: ReapResult = { requeued: [], dead: [], queuesNotified: [] };
+  const empty: ReapResult = { requeued: [], dead: [], queuesNotified: [], timedOut: [] };
   const client = await pool.connect();
   try {
     const { rows: lrows } = await client.query(
@@ -264,6 +265,44 @@ export async function reapExpiredJobs(): Promise<ReapResult> {
     if (!lrows[0].held) return empty; // another worker is reaping
     try {
       await client.query('BEGIN');
+      // Run deadlines (phase 3, decision 6) are enforced first, before the
+      // lease logic below: a job past its run's deadline fails outright
+      // instead of being requeued, and its running step is recorded failed
+      // with the timeout reason. The executor normally catches this itself;
+      // the reaper is the backstop for a stuck worker.
+      const { rows: to } = await client.query(
+        `UPDATE jobs j
+         SET status = 'failed',
+             claimed_by = NULL,
+             claimed_at = NULL,
+             lease_expires_at = NULL,
+             updated_at = now()
+         WHERE j.status IN ('claimed', 'running')
+           AND EXISTS (
+             SELECT 1 FROM workflow_runs r
+             WHERE r.id = (j.payload->>'runId')::uuid
+               AND r.deadline_at IS NOT NULL
+               AND r.deadline_at < now()
+               AND r.status = 'running'
+           )
+         RETURNING j.id, j.payload`,
+      );
+      for (const j of to) {
+        const runId = (j.payload as Record<string, unknown> | null)?.runId;
+        if (typeof runId === 'string') {
+          await client.query(
+            `UPDATE workflow_runs SET status = 'failed', finished_at = now()
+             WHERE id = $1 AND status = 'running'`,
+            [runId],
+          );
+          await client.query(
+            `UPDATE step_executions
+             SET status = 'failed', error = 'run deadline exceeded (timeout)', finished_at = now()
+             WHERE run_id = $1 AND status = 'running'`,
+            [runId],
+          );
+        }
+      }
       const { rows: rq } = await client.query(
         `UPDATE jobs
          SET status = 'queued',
@@ -313,6 +352,7 @@ export async function reapExpiredJobs(): Promise<ReapResult> {
         requeued: rq.map((r) => r.id as string),
         dead: dd.map((d) => d.id as string),
         queuesNotified: queues,
+        timedOut: to.map((t) => t.id as string),
       };
     } finally {
       await client.query(`SELECT pg_advisory_unlock($1)`, [REAPER_ADVISORY_LOCK]);

@@ -114,6 +114,9 @@
   }
   textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; min-height: 180px; resize: vertical; }
   .error { color: var(--red); font-size: 13px; margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; }
+  .secret-box { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); font-size: 13px; }
+  .secret-box p { margin: 8px 0 0; word-break: break-all; }
+  .secret-box code { font-size: 12px; }
   .empty { color: var(--muted); font-size: 14px; padding: 8px; }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
   td, th { text-align: left; padding: 8px 6px; border-top: 1px solid var(--border); vertical-align: top; }
@@ -151,6 +154,11 @@
       <textarea id="wfDef" spellcheck="false"></textarea>
       <button id="createBtn">Create workflow</button>
       <p class="error" id="createError"></p>
+      <div id="webhookSecretBox" class="secret-box" hidden>
+        <strong>Webhook secret, copy it now. It is shown once.</strong>
+        <p>Trigger URL: <code id="webhookUrl"></code></p>
+        <p>Secret: <code id="webhookSecret"></code></p>
+      </div>
     </section>
     <section class="card">
       <h2>Dead letters</h2>

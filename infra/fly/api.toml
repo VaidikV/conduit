@@ -1,7 +1,4 @@
-# Fly.io: API service. One shared-cpu-1x 256MB machine.
-# FREE PLAN SETUP: this machine auto-stops when idle and wakes on the next
-# request, so it only bills for the minutes it actually serves. The worker
-# and scheduler stay always-on; the API does not need to be.
+# Fly.io: API service. One shared-cpu-1x 256MB machine, always on.
 # Deploy with: fly deploy --config infra/fly/api.toml
 # Secrets (set once): fly secrets set DATABASE_URL=<neon url> --config infra/fly/api.toml
 app = "conduit-api"
@@ -17,9 +14,9 @@ primary_region = "iad"
 [http_service]
   internal_port = 3000
   force_https = true
-  auto_stop_machines = true
+  auto_stop_machines = false
   auto_start_machines = true
-  min_machines_running = 0
+  min_machines_running = 1
 
 [[vm]]
   size = "shared-cpu-1x"

@@ -119,7 +119,7 @@ async function refreshRuns() {
     .map(
       (r) => `<div class="row ${state.selectedRun === r.id ? 'selected' : ''}" data-run="${esc(r.id)}">
         <div class="grow">
-          <div class="sub">${esc(r.trigger)} &middot; ${fmtTime(r.started_at)}</div>
+          <div class="sub">${esc(r.trigger)} &middot; ${fmtTime(r.started_at)}${r.deadline_at ? ' &middot; deadline ' + fmtTime(r.deadline_at) : ''}</div>
         </div>
         ${pill(r.status)}
       </div>`,
@@ -213,6 +213,14 @@ async function createWorkflow() {
     });
     $('wfName').value = '';
     $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
+    // A webhook workflow's secret is shown once, at creation.
+    if (wf.webhook_secret) {
+      $('webhookUrl').textContent = `${location.origin}/workflows/${wf.id}/trigger`;
+      $('webhookSecret').textContent = wf.webhook_secret;
+      $('webhookSecretBox').hidden = false;
+    } else {
+      $('webhookSecretBox').hidden = true;
+    }
     await refreshWorkflows();
     selectWorkflow(wf.id);
   } catch (err) {

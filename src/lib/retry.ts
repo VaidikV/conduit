@@ -52,8 +52,24 @@ export class StepHttpError extends Error {
   }
 }
 
+/**
+ * A step (or run) that ran out of its time budget. Deliberately distinct
+ * from an ordinary error: a timeout is a first-class failure mode, not a
+ * transient fault, so it is never retried and it is reported as a timeout
+ * in the ledger, not as a generic failure.
+ */
+export class StepTimeoutError extends Error {
+  readonly timeout = true as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'StepTimeoutError';
+  }
+}
+
 /** True when trying the same step again could plausibly succeed. */
 export function isRetryable(err: unknown): boolean {
+  if (err instanceof StepTimeoutError) return false; // budget spent, not a fault
   if (err instanceof StepHttpError) {
     if (err.status === undefined) return true; // never got a response
     return RETRYABLE_STATUSES.has(err.status);
