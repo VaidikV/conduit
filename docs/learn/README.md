@@ -39,14 +39,15 @@ In the age of AI, typing out code is no longer the skill. Judging it is. So the 
 
 ## Entries
 
-0. [Before you start](00-prerequisites.md) — the three tools you need, and how to prove they work.
-1. [What is Conduit?](01-what-is-conduit.md) — the big idea and the five pieces.
-2. [How the queue works](02-how-the-queue-works.md) — the to-do list, the bell, and the no-double-chore rule.
-3. [How a chore actually runs](03-how-a-chore-actually-runs.md) — the recipe, the run, the step receipts, and the first real webhook call.
-4. [How a run survives a crash](04-how-a-run-survives-a-crash.md) — at-least-once execution, resume from the ledger, and idempotency keys.
+0. [Before you start](00-prerequisites.md): the three tools you need, and how to prove they work.
+1. [What is Conduit?](01-what-is-conduit.md): the big idea and the five pieces.
+2. [How the queue works](02-how-the-queue-works.md): the to-do list, the bell, and the no-double-chore rule.
+3. [How a chore actually runs](03-how-a-chore-actually-runs.md): the recipe, the run, the step receipts, and the first real webhook call.
+4. [How a run survives a crash](04-how-a-run-survives-a-crash.md): at-least-once execution, resume from the ledger, and idempotency keys.
 5. [How a step learns to knock politely](05-retry-policy-and-exponential-backoff.md): retry policy, exponential backoff with jitter, and honoring Retry-After.
 6. [How the worker proves it is still alive](06-how-the-worker-proves-it-is-still-alive.md): lease heartbeats, ownership-conditional writes, and the zombie worker.
 7. [How crashed jobs get rescued](07-how-crashed-jobs-get-rescued.md): the expired-job reaper, poison jobs, and automatic crash recovery.
 8. [How dead jobs get a second chance](08-how-dead-jobs-get-a-second-chance.md): dead-letter visibility, replay with fresh budgets, and the alert hook.
 9. [One tick, one run](09-one-tick-one-run.md): scheduler concurrency and duplicate prevention with an atomic tick claim.
 10. [When the bell never rings](10-when-the-bell-never-rings.md): polling fallback for missed notifications.
+11. [How workflows learned to choose](11-how-workflows-learned-to-choose.md): branching, skipped as a ledger state, and conditions on prior outputs.

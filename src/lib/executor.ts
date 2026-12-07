@@ -27,10 +27,22 @@ export interface HttpRequestConfig {
   retry?: { maxAttempts?: number };
 }
 
+export interface StepCondition {
+  /** Id of an earlier step whose output this condition reads. */
+  step: string;
+  /** Dot-separated path into that step's output, e.g. "bodyJson.ok". */
+  path: string;
+  op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte' | 'exists';
+  /** Required for every op except `exists`. Compared with strict equality. */
+  value?: unknown;
+}
+
 export interface StepDefinition {
   id: string;
   type: string;
   config?: Record<string, unknown>;
+  /** Optional branch condition. When present and false, the step is skipped. */
+  if?: StepCondition;
 }
 
 export interface WorkflowDefinition {
@@ -41,6 +53,7 @@ export interface WorkflowDefinition {
 
 const KNOWN_NODE_TYPES = new Set(['http_request']);
 const KNOWN_TRIGGER_TYPES = new Set(['cron', 'manual', 'webhook']);
+const CONDITION_OPS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'exists']);
 const MAX_BODY_CHARS = 32_768;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -62,7 +75,8 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
   if (!Array.isArray(d.steps)) {
     throw new Error('definition.steps must be an array');
   }
-  for (const s of d.steps) {
+  for (let i = 0; i < d.steps.length; i++) {
+    const s = d.steps[i];
     if (!s || typeof s !== 'object') {
       throw new Error('each step must be an object');
     }
@@ -78,6 +92,40 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
       (typeof step.config !== 'object' || step.config === null)
     ) {
       throw new Error(`step "${step.id}": config must be an object`);
+    }
+    // Optional branch condition (phase 3, decision 1): { "step", "path", "op", "value" }.
+    // The referenced step must exist and come earlier: a condition can only
+    // read output that already exists when the step is reached.
+    const cond = step.if as Record<string, unknown> | undefined;
+    if (cond !== undefined) {
+      if (typeof cond !== 'object' || cond === null || Array.isArray(cond)) {
+        throw new Error(`step "${step.id}": if must be an object`);
+      }
+      if (typeof cond.step !== 'string' || cond.step.length === 0) {
+        throw new Error(`step "${step.id}": if.step must be a step id`);
+      }
+      if (typeof cond.path !== 'string' || cond.path.length === 0) {
+        throw new Error(`step "${step.id}": if.path must be a non-empty string`);
+      }
+      if (!CONDITION_OPS.has(String(cond.op))) {
+        throw new Error(
+          `step "${step.id}": if.op must be one of: ${[...CONDITION_OPS].join(', ')}`,
+        );
+      }
+      if (cond.op !== 'exists' && cond.value === undefined) {
+        throw new Error(`step "${step.id}": if.value is required for op "${String(cond.op)}"`);
+      }
+      const refIdx = (d.steps as Record<string, unknown>[]).findIndex(
+        (other) => (other as Record<string, unknown>).id === cond.step,
+      );
+      if (refIdx === -1) {
+        throw new Error(`step "${step.id}": if.step "${String(cond.step)}" does not exist`);
+      }
+      if (refIdx >= i) {
+        throw new Error(
+          `step "${step.id}": if.step "${String(cond.step)}" must come before this step`,
+        );
+      }
     }
     // Optional retry policy: { "maxAttempts": 3 }. Bounds keep one step from
     // wedging a worker: at least 1 (no retries), at most 10.
@@ -166,6 +214,64 @@ export async function scheduleRun(
 }
 
 /**
+ * Branch conditions (phase 3, decision 1).
+ *
+ * A condition reads one earlier step's output from the ledger. The rules
+ * are deliberately boring:
+ * - A missing step output or a missing path means the condition is false
+ *   for every op. Never an error: a typo in a path skips the step, it does
+ *   not crash the run.
+ * - `exists` is true exactly when the path resolves (even to null).
+ * - `eq`/`ne` use strict equality on JSON scalars; objects compare by
+ *   identity, so they are never equal.
+ * - Comparisons are numeric only; a non-number on either side is false.
+ */
+export function resolvePath(obj: unknown, path: string): unknown {
+  let cur: unknown = obj;
+  for (const seg of path.split('.')) {
+    if (cur === null || typeof cur !== 'object') return undefined;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
+export function evaluateCondition(
+  cond: StepCondition,
+  outputs: Map<string, unknown>,
+): boolean {
+  const output = outputs.get(cond.step);
+  if (output === undefined) return false;
+  const actual = resolvePath(output, cond.path);
+  if (actual === undefined) return false;
+  switch (cond.op) {
+    case 'exists':
+      return true;
+    case 'eq':
+      return actual === cond.value;
+    case 'ne':
+      return actual !== cond.value;
+    case 'gt':
+      return (
+        typeof actual === 'number' && typeof cond.value === 'number' && actual > cond.value
+      );
+    case 'gte':
+      return (
+        typeof actual === 'number' && typeof cond.value === 'number' && actual >= cond.value
+      );
+    case 'lt':
+      return (
+        typeof actual === 'number' && typeof cond.value === 'number' && actual < cond.value
+      );
+    case 'lte':
+      return (
+        typeof actual === 'number' && typeof cond.value === 'number' && actual <= cond.value
+      );
+    default:
+      return false;
+  }
+}
+
+/**
  * Run every step of a run in order, recording each step execution.
  * First failing step stops the run.
  *
@@ -192,8 +298,45 @@ export async function executeRun(runId: string): Promise<void> {
   const def = rows[0].definition as unknown;
   validateDefinition(def);
 
+  // Prior step outputs, read from the ledger (not memory): on resume, the
+  // steps that already succeeded did so in an earlier life, and conditions
+  // on later steps still need their outputs. Succeeded steps only; a failed
+  // or skipped step has no output to branch on.
+  const outputs = new Map<string, unknown>();
+  const { rows: orows } = await pool.query(
+    `SELECT step_id, output FROM step_executions
+     WHERE run_id = $1 AND status = 'succeeded'`,
+    [runId],
+  );
+  for (const o of orows) {
+    outputs.set(o.step_id as string, o.output as unknown);
+  }
+
   for (let i = 0; i < (def.steps ?? []).length; i++) {
     const step = (def.steps as StepDefinition[])[i];
+    // Branching: a false condition records the step as skipped and moves on.
+    // The skip is a ledger row, not an absence, so resume, replay, and the
+    // API all see the decision. A skipped receipt is final for its step id,
+    // like a succeeded one: changing the condition text does not invalidate
+    // it (change the step id to force a re-evaluation).
+    if (step.if !== undefined && !evaluateCondition(step.if, outputs)) {
+      await pool.query(
+        `INSERT INTO step_executions (run_id, step_id, step_index, input, status, started_at, finished_at)
+         VALUES ($1, $2, $3, $4, 'skipped', now(), now())
+         ON CONFLICT (run_id, step_index) DO UPDATE
+           SET step_id = EXCLUDED.step_id,
+               status = 'skipped',
+               input = EXCLUDED.input,
+               output = NULL,
+               error = NULL,
+               started_at = now(),
+               finished_at = now()
+           WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+              OR step_executions.step_id <> EXCLUDED.step_id`,
+        [runId, step.id, i, JSON.stringify(step.config ?? {})],
+      );
+      continue;
+    }
     const maxAttempts = maxAttemptsFor(step);
     // Retry loop. Each iteration claims the ledger row: insert it fresh, or
     // reset a stale one left by an earlier attempt. If the row is already
@@ -220,13 +363,13 @@ export async function executeRun(runId: string): Promise<void> {
                error = NULL,
                started_at = now(),
                finished_at = NULL
-           WHERE step_executions.status <> 'succeeded'
+           WHERE step_executions.status NOT IN ('succeeded', 'skipped')
               OR step_executions.step_id <> EXCLUDED.step_id
          RETURNING id, attempt`,
         [runId, step.id, i, JSON.stringify(step.config ?? {})],
       );
       if (srows.length === 0) {
-        break; // Already succeeded. Never re-fire a completed step.
+        break; // Already succeeded or skipped. Never re-fire a completed step.
       }
       const stepExecId = srows[0].id as string;
       const attempt = srows[0].attempt as number;
@@ -238,6 +381,7 @@ export async function executeRun(runId: string): Promise<void> {
            WHERE id = $1`,
           [stepExecId, JSON.stringify(output)],
         );
+        outputs.set(step.id, output);
         break;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -356,10 +500,22 @@ async function runHttpRequest(
     });
   }
 
+  // A parsed view of the body when it is JSON, so branch conditions can
+  // read fields (bodyJson.ok) instead of string-matching raw text. Absent
+  // when the body is not JSON. Parsed from the full response text, not the
+  // truncated stored copy.
+  let bodyJson: unknown;
+  try {
+    bodyJson = JSON.parse(text);
+  } catch {
+    bodyJson = undefined;
+  }
+
   return {
     status: res.status,
     headers: respHeaders,
     body: truncated ? text.slice(0, MAX_BODY_CHARS) : text,
+    ...(bodyJson !== undefined ? { bodyJson } : {}),
     truncated,
     durationMs: Date.now() - started,
   };
