@@ -1,28 +1,24 @@
 # Conduit
 
-A self-hosted workflow automation engine, built from scratch to learn systems end to end.
+A self-hosted workflow automation engine, built from scratch to learn systems end to end. Workflows run on a schedule or on demand, each step calls an HTTP endpoint, and every execution is recorded so a crash loses nothing.
 
-## What this is
+![Conduit control plane on desktop](docs/screenshots/ui-desktop.png)
 
-Conduit runs automated workflows: on a schedule, on a webhook, on an event. The architecture is inspired by n8n, rebuilt by one person to learn how the pieces fit together. Servers, queues, databases, workers, retries, all of it, on its own host.
+## What it does
 
-This is a learning project first. It will be useful second. Both are on purpose.
+- **Workflows as JSON.** A versioned recipe: a trigger plus a list of steps. The only step type so far is `http_request`.
+- **Manual and cron triggers.** Run a workflow by hand from the UI or API, or let the scheduler fire it on a cron expression.
+- **Branching.** A step can carry an `if` condition that reads an earlier step's output (`bodyJson.ok`, a status code, a score). A false condition records the step as `skipped`, never as a failure.
+- **Durable execution.** Every step is recorded in a ledger. A worker can die mid-run and the next worker resumes where it stopped instead of starting over.
+- **Retries that respect the server.** Network errors, timeouts, 408, 429, and 5xx retry with exponential backoff and jitter. `Retry-After` on 429 is honored. Other 4xx fail fast.
+- **Idempotency keys.** Every HTTP step sends a deterministic `Idempotency-Key` so a retried request is not applied twice by a receiver that honors it.
+- **Crash recovery.** Workers hold 30 second leases with heartbeats. An expired-job reaper returns orphaned jobs to the queue, and a dead-letter queue (`GET /jobs?status=dead`) with replay gives failed jobs a second chance.
+- **No double runs.** The scheduler claims each cron tick atomically, so two schedulers never fire the same tick twice, and missed ticks do not backfill.
+- **A control plane.** The API serves a single-page UI: list workflows, create one, run it, watch steps live, and replay dead jobs.
 
-## Architecture
+![Conduit control plane on phone](docs/screenshots/ui-phone.png)
 
-Five pieces, each earning its place:
-
-- **API server**: defines workflows, serves the control plane.
-- **Scheduler**: cron-like triggers, decides what is due.
-- **Workers**: pull jobs off the queue and execute steps. The pool scales horizontally.
-- **Postgres**: workflows, execution history, credentials, and the job queue itself (`FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY`). The source of truth.
-- **Redis**: deferred. Postgres is the queue until an observed limitation says otherwise (ADR-001).
-
-Design decisions live in `docs/`, written as we go. The docs are half the project.
-
-Learning along? [`docs/learn/`](docs/learn/) explains every substantial step in plain words, with diagrams.
-
-## Running locally
+## Quickstart
 
 Prerequisites: Node 24, Docker.
 
@@ -37,29 +33,63 @@ npm run db:seed
 Then run each process in its own terminal:
 
 ```sh
-npm run dev:api        # :3000
+npm run dev:api        # :3000, serves the UI too
 npm run dev:worker
 npm run dev:scheduler
 ```
 
-Prove the queue works:
+Open [localhost:3000](http://localhost:3000). The seeded `hello` workflow is already there: press **Run**, then click the run to watch its steps go green. Or do the same with curl:
 
 ```sh
 curl -X POST localhost:3000/workflows/11111111-1111-1111-1111-111111111111/run
-# watch the worker claim it, then:
-curl localhost:3000/jobs/<jobId>   # status: succeeded
+curl localhost:3000/runs/<runId>   # steps, attempts, outputs, errors
 ```
 
-The `heartbeat` workflow fires every minute on its own, so you can watch the scheduler enqueue without touching anything.
+The `heartbeat` workflow fires every minute on its own, so you can watch the scheduler enqueue without touching anything. A local receiver for the seed workflows lives in `scripts/receiver.mjs`.
 
-## Phases
+A minimal workflow looks like this:
 
-1. **First workflow, end to end.** A cron trigger fires, a worker picks it up, it calls a webhook, the execution is recorded. Done, this is the repo you are reading.
-2. **Durability.** Retries with backoff, dead letters, crash recovery. A worker can die mid-job and nothing is lost.
-3. **Webhooks and secrets.** The outside world calls in, credentials are encrypted at rest.
-4. **Multi-step workflows.** DAG execution, branching, real workflow semantics.
-5. **Production.** Docker Compose on its own host, TLS, deploys from CI, metrics worth looking at.
+```json
+{
+  "version": 1,
+  "trigger": { "type": "manual" },
+  "steps": [
+    { "id": "ping", "type": "http_request",
+      "config": { "method": "GET", "url": "http://localhost:3000/health" } },
+    { "id": "report", "type": "http_request",
+      "config": { "method": "GET", "url": "http://localhost:3000/health" },
+      "if": { "step": "ping", "path": "status", "op": "eq", "value": 200 } }
+  ]
+}
+```
+
+## How it works
+
+Five pieces, each earning its place:
+
+- **API server**: defines workflows, serves the control plane.
+- **Scheduler**: cron triggers, decides what is due, claims each tick atomically.
+- **Workers**: pull jobs off the queue and execute steps. The pool scales horizontally.
+- **Postgres**: workflows, execution history, and the job queue itself (`FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY`). The source of truth. A 30 second poll is the fallback for missed notifications.
+- **Redis**: deferred. Postgres is the queue until an observed limitation says otherwise (ADR-001).
+
+The queue is the interesting part: a claimed job is a row, a bell is a notification, and the step ledger is what makes a run resumable. Design decisions live in `docs/architecture.md` as ADRs. The learning journal in [`docs/learn/`](docs/learn/) explains every substantial step in plain words, with diagrams.
+
+## API cheatsheet
+
+| Call | What it does |
+| --- | --- |
+| `GET /health` | API and database status |
+| `GET /workflows` | List workflows |
+| `POST /workflows` | Create a workflow (definition is validated) |
+| `POST /workflows/:id/run` | Start a run, returns `runId` |
+| `GET /workflows/:id/runs` | Recent runs for a workflow |
+| `GET /runs/:id` | Run plus its step executions |
+| `GET /jobs?status=dead` | Dead-letter queue |
+| `POST /jobs/:id/replay` | Replay a dead job with fresh budgets |
 
 ## Status
 
-Public and early. Phase 1 (first workflow, end to end) is done; phase 2 (durability: retries, backoff, crash recovery) is up next.
+Public and early. Phase 1 (first workflow end to end) and Phase 2 (durability: retries, backoff, heartbeats, reaper, dead letters, scheduler safety, polling fallback) are done. Phase 3 (expressiveness and operability) is in progress: branching and the web UI are shipped, and waits, parallel steps, webhook triggers, timeouts, secrets, concurrency limits, and observability are coming next.
+
+This is a learning project first. It will be useful second. Both are on purpose.
