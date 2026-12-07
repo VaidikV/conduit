@@ -1,11 +1,23 @@
 import 'dotenv/config';
 import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pool from '../lib/db.js';
 import { replayDeadJob } from '../lib/queue.js';
 import { scheduleRun, validateDefinition } from '../lib/executor.js';
 
 const app = express();
 app.use(express.json());
+
+// Control plane: the single-page UI lives in public/ at the repo root and is
+// served by the API itself, so one process is the whole product. No build step.
+const publicDir = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  'public',
+);
+app.use(express.static(publicDir));
 
 const JOB_STATUSES = ['queued', 'claimed', 'running', 'succeeded', 'failed', 'dead'];
 const JOB_COLUMNS =

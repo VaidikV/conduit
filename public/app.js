@@ -1,0 +1,238 @@
+// Conduit control plane. Vanilla JS, no build step. Polls the API.
+const $ = (id) => document.getElementById(id);
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+
+const state = { workflows: [], selectedWf: null, runs: [], selectedRun: null };
+
+const EXAMPLE_DEF = {
+  version: 1,
+  trigger: { type: 'manual' },
+  steps: [
+    {
+      id: 'ping',
+      type: 'http_request',
+      config: { method: 'GET', url: 'http://localhost:3000/health' },
+    },
+    {
+      id: 'report',
+      type: 'http_request',
+      config: { method: 'GET', url: 'http://localhost:3000/health' },
+      if: { step: 'ping', path: 'status', op: 'eq', value: 200 },
+    },
+  ],
+};
+
+async function api(path, opts) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { 'content-type': 'application/json', ...(opts?.headers ?? {}) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `request failed: ${res.status}`);
+  return data;
+}
+
+function pill(status) {
+  return `<span class="pill ${esc(status)}">${esc(status)}</span>`;
+}
+
+function fmtTime(s) {
+  if (!s) return '';
+  return new Date(s).toLocaleString();
+}
+
+async function refreshHealth() {
+  try {
+    const h = await api('/health');
+    $('healthDot').className = 'dot ' + (h.ok ? 'ok' : 'down');
+    $('healthText').textContent = h.ok ? 'api up' : 'api down';
+  } catch {
+    $('healthDot').className = 'dot down';
+    $('healthText').textContent = 'api down';
+  }
+}
+
+async function refreshWorkflows() {
+  const wfs = await api('/workflows');
+  state.workflows = wfs;
+  const el = $('workflowList');
+  if (wfs.length === 0) {
+    el.innerHTML = '<p class="empty">No workflows yet. Create one below.</p>';
+    return;
+  }
+  el.innerHTML = wfs
+    .map(
+      (w) => `<div class="row ${state.selectedWf === w.id ? 'selected' : ''}" data-wf="${esc(w.id)}">
+        <div class="grow">
+          <div class="name">${esc(w.name)}</div>
+          <div class="sub">${w.definition?.trigger?.type === 'cron' ? 'cron ' + esc(w.definition.trigger.cron ?? '') : 'manual'}${w.next_run_at ? ' &middot; next ' + fmtTime(w.next_run_at) : ''}</div>
+        </div>
+        <button class="runBtn" data-wf="${esc(w.id)}">Run</button>
+      </div>`,
+    )
+    .join('');
+  el.querySelectorAll('.row').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('.runBtn')) return;
+      selectWorkflow(row.dataset.wf);
+    });
+  });
+  el.querySelectorAll('.runBtn').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      btn.disabled = true;
+      try {
+        await api(`/workflows/${btn.dataset.wf}/run`, { method: 'POST', body: '{}' });
+        selectWorkflow(btn.dataset.wf);
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+async function selectWorkflow(wfId) {
+  state.selectedWf = wfId;
+  state.selectedRun = null;
+  $('detailCard').hidden = true;
+  const wf = state.workflows.find((w) => w.id === wfId);
+  $('runsTitle').textContent = wf ? `Runs: ${wf.name}` : 'Runs';
+  await refreshRuns();
+  refreshWorkflows();
+}
+
+async function refreshRuns() {
+  if (!state.selectedWf) return;
+  const runs = await api(`/workflows/${state.selectedWf}/runs`);
+  state.runs = runs;
+  const el = $('runList');
+  if (runs.length === 0) {
+    el.innerHTML = '<p class="empty">No runs yet. Press Run on the workflow.</p>';
+    return;
+  }
+  el.innerHTML = runs
+    .map(
+      (r) => `<div class="row ${state.selectedRun === r.id ? 'selected' : ''}" data-run="${esc(r.id)}">
+        <div class="grow">
+          <div class="sub">${esc(r.trigger)} &middot; ${fmtTime(r.started_at)}</div>
+        </div>
+        ${pill(r.status)}
+      </div>`,
+    )
+    .join('');
+  el.querySelectorAll('.row').forEach((row) => {
+    row.addEventListener('click', () => selectRun(row.dataset.run));
+  });
+}
+
+async function selectRun(runId) {
+  state.selectedRun = runId;
+  $('detailCard').hidden = false;
+  await refreshRunDetail();
+  refreshRuns();
+}
+
+async function refreshRunDetail() {
+  if (!state.selectedRun) return;
+  const run = await api(`/runs/${state.selectedRun}`);
+  $('detailTitle').textContent = `Run ${run.status}`;
+  const steps = run.steps ?? [];
+  $('runDetail').innerHTML =
+    steps.length === 0
+      ? '<p class="empty">No steps yet.</p>'
+      : `<table>
+        <tr><th>Step</th><th>Status</th><th>Try</th><th>Detail</th></tr>
+        ${steps
+          .map(
+            (s) => `<tr>
+              <td class="mono">${esc(s.step_id)}</td>
+              <td>${pill(s.status)}</td>
+              <td>${esc(s.attempt)}</td>
+              <td>${s.error ? `<span class="error">${esc(s.error)}</span>` : ''}
+                ${s.output ? `<details><summary>output</summary><pre>${esc(JSON.stringify(s.output, null, 2))}</pre></details>` : ''}
+              </td>
+            </tr>`,
+          )
+          .join('')}
+      </table>`;
+  return run.status;
+}
+
+async function refreshDead() {
+  const jobs = await api('/jobs?status=dead');
+  const el = $('deadList');
+  if (jobs.length === 0) {
+    el.innerHTML = '<p class="empty">No dead jobs.</p>';
+    return;
+  }
+  el.innerHTML = jobs
+    .map(
+      (j) => `<div class="row">
+        <div class="grow">
+          <div class="name mono">${esc(j.id.slice(0, 8))} &middot; ${esc(j.kind)}</div>
+          <div class="sub">${esc(j.attempts)} attempts &middot; ${fmtTime(j.updated_at)}</div>
+        </div>
+        <button class="ghost replayBtn" data-job="${esc(j.id)}">Replay</button>
+      </div>`,
+    )
+    .join('');
+  el.querySelectorAll('.replayBtn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api(`/jobs/${btn.dataset.job}/replay`, { method: 'POST', body: '{}' });
+        await refreshDead();
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+async function createWorkflow() {
+  const name = $('wfName').value.trim();
+  $('createError').textContent = '';
+  let definition;
+  try {
+    definition = JSON.parse($('wfDef').value);
+  } catch {
+    $('createError').textContent = 'Definition is not valid JSON.';
+    return;
+  }
+  try {
+    const wf = await api('/workflows', {
+      method: 'POST',
+      body: JSON.stringify({ name, definition }),
+    });
+    $('wfName').value = '';
+    $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
+    await refreshWorkflows();
+    selectWorkflow(wf.id);
+  } catch (err) {
+    $('createError').textContent = err.message;
+  }
+}
+
+$('createBtn').addEventListener('click', createWorkflow);
+$('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
+
+async function tick() {
+  await refreshHealth();
+  await refreshWorkflows().catch(() => {});
+  await refreshRuns().catch(() => {});
+  await refreshDead().catch(() => {});
+  if (state.selectedRun) {
+    const status = await refreshRunDetail().catch(() => null);
+    if (status === 'running') setTimeout(() => refreshRunDetail().catch(() => {}), 2000);
+  }
+}
+
+tick();
+setInterval(tick, 5000);
