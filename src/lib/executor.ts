@@ -112,6 +112,8 @@ export interface WorkflowDefinition {
   steps?: StepDefinition[];
   /** Overall run deadline in seconds from when execution first starts. */
   deadlineSeconds?: number;
+  /** Max runs of this workflow executing at once (phase 3, decision 8). */
+  maxConcurrentRuns?: number;
 }
 
 const KNOWN_NODE_TYPES = new Set(['http_request', 'wait', 'parallel']);
@@ -147,6 +149,18 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
       throw new Error(
         `deadlineSeconds must be a number between 0 and ${MAX_RUN_DEADLINE_SECONDS}`,
       );
+    }
+  }
+  // Concurrency limit (phase 3, decision 8): max runs executing at once.
+  // A whole number from 1 to 100; unset means no limit.
+  if (d.maxConcurrentRuns !== undefined) {
+    if (
+      typeof d.maxConcurrentRuns !== 'number' ||
+      !Number.isInteger(d.maxConcurrentRuns) ||
+      d.maxConcurrentRuns < 1 ||
+      d.maxConcurrentRuns > 100
+    ) {
+      throw new Error('maxConcurrentRuns must be a whole number between 1 and 100');
     }
   }
   if (!Array.isArray(d.steps)) {

@@ -70,28 +70,112 @@ export async function enqueueJob(opts: {
   return id;
 }
 
+/**
+ * Claim the oldest due queued job (phase 3, decision 8: concurrency limits).
+ *
+ * A workflow may cap its concurrent runs with maxConcurrentRuns in its
+ * definition. The cap is checked here, at claim time, by counting the
+ * workflow's other runs with status 'running': when the count is at the
+ * cap, the job stays queued and the next candidate is tried, so a blocked
+ * workflow never head-of-line blocks other workflows and nothing is
+ * dropped. The check and the claim are one transaction, serialized per
+ * workflow by an advisory lock on the workflow id, so two workers racing
+ * to claim the last free slot cannot both pass the count.
+ *
+ * Branch jobs are never gated: they belong to a run that is already
+ * counted, and gating them would stall the parallel join.
+ */
 export async function claimJob(workerId: string, queue = 'default'): Promise<Job | null> {
-  const { rows } = await pool.query(
-    `UPDATE jobs
-     SET status = 'claimed',
-         claimed_by = $1,
-         claimed_at = now(),
-         lease_expires_at = now() + make_interval(secs => $3),
-         attempts = attempts + 1,
-         updated_at = now()
-     WHERE id = (
-       SELECT id FROM jobs
-       WHERE status = 'queued'
-         AND queue = $2
-         AND run_at <= now()
-       ORDER BY run_at, id
-       LIMIT 1
-       FOR UPDATE SKIP LOCKED
-     )
-     RETURNING *`,
-    [workerId, queue, LEASE_TTL_SECONDS],
-  );
-  return (rows[0] as Job | undefined) ?? null;
+  const skipped: string[] = [];
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `SELECT id, kind, payload FROM jobs
+         WHERE status = 'queued'
+           AND queue = $1
+           AND run_at <= now()
+           AND NOT (id = ANY($2::uuid[]))
+         ORDER BY run_at, id
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`,
+        [queue, skipped],
+      );
+      if (rows.length === 0) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const job = rows[0] as { id: string; kind: string; payload: Record<string, unknown> };
+      if (job.kind === 'workflow_run') {
+        const runId = job.payload?.runId;
+        if (typeof runId === 'string') {
+          const { rows: rrows } = await client.query(
+            `SELECT r.workflow_id, w.definition->>'maxConcurrentRuns' AS max_concurrent
+             FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
+             WHERE r.id = $1`,
+            [runId],
+          );
+          const maxConcurrent =
+            rrows[0]?.max_concurrent === null || rrows[0]?.max_concurrent === undefined
+              ? null
+              : parseInt(rrows[0].max_concurrent as string, 10);
+          if (maxConcurrent !== null && !Number.isNaN(maxConcurrent)) {
+            await client.query(
+              `SELECT pg_advisory_xact_lock(hashtext($1::text))`,
+              [rrows[0].workflow_id as string],
+            );
+            // Count the workflow's OTHER runs that are actually executing
+            // right now: a run counts only while one of its jobs (its own
+            // job, or a branch job during a parallel join) is claimed or
+            // running. Counting by run status alone deadlocks: a run is
+            // 'running' from creation, so two queued runs would each count
+            // the other against the limit and neither could ever be claimed.
+            // A merely queued run (waiting for a slot, or parked on a wait
+            // step) holds no slot, which is the point of the limit: it caps
+            // runs consuming workers, not runs that exist.
+            const { rows: crows } = await client.query(
+              `SELECT COUNT(*) AS n FROM workflow_runs r2
+               WHERE r2.workflow_id = $1
+                 AND r2.status = 'running'
+                 AND r2.id <> $2
+                 AND EXISTS (
+                   SELECT 1 FROM jobs j
+                   WHERE (j.payload->>'runId')::uuid = r2.id
+                     AND j.status IN ('claimed', 'running')
+                 )`,
+              [rrows[0].workflow_id as string, runId],
+            );
+            if (parseInt(crows[0].n as string, 10) >= maxConcurrent) {
+              skipped.push(job.id);
+              await client.query('ROLLBACK');
+              continue;
+            }
+          }
+        }
+      }
+      const { rows: crows } = await client.query(
+        `UPDATE jobs
+         SET status = 'claimed',
+             claimed_by = $1,
+             claimed_at = now(),
+             lease_expires_at = now() + make_interval(secs => $2),
+             attempts = attempts + 1,
+             updated_at = now()
+         WHERE id = $3
+         RETURNING *`,
+        [workerId, LEASE_TTL_SECONDS, job.id],
+      );
+      await client.query('COMMIT');
+      return (crows[0] as Job | undefined) ?? null;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  return null;
 }
 
 export async function markRunning(id: string, workerId: string): Promise<boolean> {
@@ -134,12 +218,19 @@ export async function finishJob(
   status: 'succeeded' | 'failed',
   workerId: string,
 ): Promise<boolean> {
-  const { rowCount } = await pool.query(
+  const { rows } = await pool.query(
     `UPDATE jobs SET status = $2, lease_expires_at = NULL, updated_at = now()
-     WHERE id = $1 AND claimed_by = $3 AND status IN ('claimed', 'running')`,
+     WHERE id = $1 AND claimed_by = $3 AND status IN ('claimed', 'running')
+     RETURNING queue`,
     [id, status, workerId],
   );
-  return (rowCount ?? 0) > 0;
+  if ((rows.length ?? 0) === 0) return false;
+  // A finished job may have freed a concurrency slot (phase 3, decision 8):
+  // ring the bell so workers re-check the queue at once instead of waiting
+  // for the next 30s poll. The bell is cheap and idempotent; a worker that
+  // finds nothing queued simply claims nothing.
+  await pool.query(`SELECT pg_notify('jobs', $1)`, [rows[0].queue as string]);
+  return true;
 }
 
 export type ReplayResult =
