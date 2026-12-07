@@ -84,6 +84,8 @@ Five pieces, each earning its place:
 
 The queue is the interesting part: a claimed job is a row, a bell is a notification, and the step ledger is what makes a run resumable. Design decisions live in `docs/architecture.md` as ADRs. The learning journal in [`docs/learn/`](docs/learn/) explains every substantial step in plain words, with diagrams.
 
+For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/conduit-walkthrough.mp4) or flip through the [slides (PDF)](docs/walkthrough/conduit-slides.pdf). They cover job claiming, leases and the reaper, the step ledger, idempotency keys, retries, dead letters and the scheduler.
+
 ## API cheatsheet
 
 | Call | What it does |
