@@ -102,6 +102,16 @@ The queue is the interesting part: a claimed job is a row, a bell is a notificat
 | `GET /workflows/:id/secrets` | List a workflow's secret names |
 | `DELETE /workflows/:id/secrets/:name` | Delete a secret |
 
+## Run it locally
+
+No hosting needed. Everything runs on your machine, fully offline, against a local Postgres database. See [`docs/local.md`](docs/local.md). One command with Docker:
+
+```sh
+docker compose up --build
+```
+
+Or without Docker (Postgres 16 via Homebrew, then `./scripts/dev.sh`). The UI is at http://localhost:3000.
+
 ## Deploy
 
 The complete app (API, worker, scheduler, Postgres) runs on any host that runs containers. See [`docs/deploy.md`](docs/deploy.md) for the full guide. Short version: Fly.io is the cheapest always-on option (about $6.57 a month for three small machines, plus a free Neon Postgres database), and Render is the simplest (about $7 a month for the worker, API free).

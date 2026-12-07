@@ -1,0 +1,69 @@
+# Conduit, local only. One command: docker compose up --build
+# The API and UI are at http://localhost:3000. Stop with Ctrl-C.
+# Data lives in the conduit-data volume until you run docker compose down -v.
+# For the Secrets feature, put a key in a .env file first:
+#   echo "CONDUIT_SECRETS_KEY=$(openssl rand -base64 32)" >> .env
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: conduit
+      POSTGRES_PASSWORD: conduit
+      POSTGRES_DB: conduit
+    volumes:
+      - conduit-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U conduit -d conduit"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://conduit:conduit@postgres:5432/conduit
+    command: ["sh", "-c", "npx tsx src/lib/migrate.ts && npx tsx src/lib/seed.ts"]
+
+  api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://conduit:conduit@postgres:5432/conduit
+      API_PORT: "3000"
+      CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY:-}
+    ports:
+      - "3000:3000"
+
+  worker:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://conduit:conduit@postgres:5432/conduit
+      CONDUIT_SECRETS_KEY: ${CONDUIT_SECRETS_KEY:-}
+    command: ["npx", "tsx", "src/worker/index.ts"]
+
+  scheduler:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://conduit:conduit@postgres:5432/conduit
+    command: ["npx", "tsx", "src/scheduler/index.ts"]
+
+volumes:
+  conduit-data:
