@@ -41,6 +41,12 @@ Costs: about $7 a month plus pennies for the cron runs. The free API spins down 
 
 `Dockerfile` at the repo root builds a Node 24 slim image, installs production dependencies, and defaults to running the API. The worker and scheduler override the command (see `render.yaml` and `infra/fly/*`). The repo does not track a `package-lock.json`, so the image uses plain `npm install`.
 
+## Future: Cloudflare Workers
+
+Vik already has a Cloudflare account and the `vaidikv.workers.dev` subdomain, so Cloudflare is the best long-term home for Conduit at about $5 a month (Workers Paid, for the CPU headroom) plus a free Neon Postgres database. But it is a port, not a deploy, so it is not the path for today.
+
+What would change: the API moves from Express to fetch handlers (the SQL stays the same), the worker's infinite loop becomes a Cron Trigger that drains the queue once per invocation with a time budget, the scheduler already has the `--once` mode the cron needs, the `LISTEN/NOTIFY` bell is dropped in favor of the poll fallback the engine already has, and the UI ships as Workers Static Assets. The database stays Postgres on Neon, reached through Hyperdrive. The port is worth doing after the speedrun as its own piece of work, because the worker's long executions (retries with backoff) need a real time-budget design under the Workers CPU limits.
+
 ## Notes
 
 - There is no Docker on the build VM used for this project, so the image itself is validated on first deploy, not here. If the build fails, the error comes from the host's build log.
