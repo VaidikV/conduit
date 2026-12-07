@@ -12,7 +12,7 @@ import {
   reapExpiredJobs,
   renewLease,
 } from '../lib/queue.js';
-import { executeBranch, executeRun, type RunOutcome } from '../lib/executor.js';
+import { executeRun, type RunOutcome } from '../lib/executor.js';
 
 const workerId = `worker-${randomUUID().slice(0, 8)}`;
 let draining = false;
@@ -28,26 +28,6 @@ async function execute(
     }
     console.log(`[${workerId}] executing run ${runId}`);
     return executeRun(runId);
-  }
-  if (kind === 'branch_run') {
-    const runId = payload.runId;
-    const stepIndex = payload.stepIndex;
-    const stepId = payload.stepId;
-    const branchIndex = payload.branchIndex;
-    const steps = payload.steps;
-    if (
-      typeof runId !== 'string' ||
-      typeof stepIndex !== 'number' ||
-      typeof stepId !== 'string' ||
-      typeof branchIndex !== 'number' ||
-      !Array.isArray(steps)
-    ) {
-      throw new Error('branch_run job has an invalid payload');
-    }
-    console.log(
-      `[${workerId}] executing branch ${branchIndex} of step "${stepId}" (run ${runId})`,
-    );
-    return executeBranch({ runId, stepIndex, stepId, branchIndex, steps });
   }
   throw new Error(`unknown job kind: ${kind}`);
 }

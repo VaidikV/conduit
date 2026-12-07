@@ -2,11 +2,18 @@
 
 Conduit is four pieces: an API (serves the UI), a worker (executes runs), a scheduler (fires cron ticks), and Postgres. They all talk to the same database, so any host that runs containers and gives you a Postgres URL works.
 
-## Recommended: Fly.io
+## Recommended: Fly.io, free
 
-Cheapest always-on option. Fly's Free plan (with a card on file) gives $5 of usage a month. Three shared-cpu-1x 256MB machines cost about $2.19 each a month, so the three machines together run about $6.57 a month, just over the allowance (the overage bills pay-as-you-go). Managed Postgres on Fly is $4 a month extra, so use an external database instead.
+Yes, the complete app can run for $0 out of pocket. Fly's Free plan gives $5 of usage a month when a card is on file (the card is not charged if usage stays under $5). The trick is that only the worker and scheduler need to run around the clock; the API can sleep when nobody is looking at the UI.
 
-1. Create a free [Neon](https://neon.tech) Postgres database (free tier, no expiry) and copy its connection string.
+- Worker and scheduler: one shared-cpu-1x 256MB machine each, always on, about $2.19 a month each, about $4.38 together.
+- API: one machine that auto-stops when idle and wakes on the next request. It bills only for the minutes it serves, roughly a few cents a month of normal fiddling.
+- Database: a free [Neon](https://neon.tech) Postgres database (free tier, no expiry).
+- Total usage: about $4.45 a month, inside the $5 allowance, so $0 charged.
+
+The configs in `infra/fly/` are already set up for this: the API auto-stops (`auto_stop_machines = true`, `min_machines_running = 0`) while the worker and scheduler stay on. Without a card on file, Fly gives only $1 of credit for 7 days, so the card is required for the allowance even though nothing is charged.
+
+1. Create a free [Neon](https://neon.tech) Postgres database and copy its connection string.
 2. Install `flyctl` and log in: `fly auth login`.
 3. From the repo root, create the three apps and set the secret on each:
    ```
@@ -24,9 +31,9 @@ Cheapest always-on option. Fly's Free plan (with a card on file) gives $5 of usa
    fly deploy --config infra/fly/scheduler.toml
    ```
 5. Run migrations once against Neon: `DATABASE_URL=<neon url> npm run db:migrate`, then `npm run db:seed` for the demo workflows.
-6. Open `https://conduit-api.fly.dev`.
+6. Open `https://conduit-api.fly.dev`. The first load after idle takes a few seconds while the API machine wakes.
 
-The API binds `$PORT` when set, else `$API_PORT`, else 3000.
+Watch the usage: if it ever crosses $5 in a month, Fly moves the organization to pay-as-you-go and bills the whole month. The margin is about $0.55, so heavy API use is the thing to watch. The API only bills while it serves, so it takes a lot of fiddling to cross it.
 
 ## Alternative: Render
 
@@ -35,7 +42,7 @@ The API binds `$PORT` when set, else `$API_PORT`, else 3000.
 3. Set `DATABASE_URL` to the Neon connection string in the Render dashboard.
 4. Render runs migrations? No, it does not. Run them once yourself: `DATABASE_URL=<neon url> npm run db:migrate`.
 
-Costs: about $7 a month plus pennies for the cron runs. The free API spins down after 15 minutes without traffic and takes about a minute to wake. Free Render Postgres is NOT used here on purpose: it expires 30 days after creation and its data is deleted.
+Costs: about $7 a month plus pennies for the cron runs. The free API spins down after 15 minutes without traffic and takes about a minute to wake. Free Render Postgres is NOT used here on purpose: it expires 30 days after creation and its data is deleted. Render has no free worker, so it is not the free path; it is here because it is the simplest paid one.
 
 ## What the Dockerfile does
 
