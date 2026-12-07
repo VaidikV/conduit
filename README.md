@@ -6,9 +6,11 @@ A self-hosted workflow automation engine, built from scratch to learn systems en
 
 ## What it does
 
-- **Workflows as JSON.** A versioned recipe: a trigger plus a list of steps. The only step type so far is `http_request`.
+- **Workflows as JSON.** A versioned recipe: a trigger plus a list of steps. Step types are `http_request`, `wait`, and `parallel`.
 - **Manual and cron triggers.** Run a workflow by hand from the UI or API, or let the scheduler fire it on a cron expression.
 - **Branching.** A step can carry an `if` condition that reads an earlier step's output (`bodyJson.ok`, a status code, a score). A false condition records the step as `skipped`, never as a failure.
+- **Waits.** A `wait` step pauses the run for a number of seconds without holding a worker: the job is requeued with a future `run_at` and picked up when due.
+- **Parallel steps.** A `parallel` step fans out into branches that run as child jobs on any worker, then joins when all finish, or fails fast on the first branch failure. Parallelism scales with the worker pool: one worker runs branches in turn, more workers run them at the same time.
 - **Durable execution.** Every step is recorded in a ledger. A worker can die mid-run and the next worker resumes where it stopped instead of starting over.
 - **Retries that respect the server.** Network errors, timeouts, 408, 429, and 5xx retry with exponential backoff and jitter. `Retry-After` on 429 is honored. Other 4xx fail fast.
 - **Idempotency keys.** Every HTTP step sends a deterministic `Idempotency-Key` so a retried request is not applied twice by a receiver that honors it.
