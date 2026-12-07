@@ -15,8 +15,8 @@ import {
   loadSecretsForWorkflow,
   scrubSecrets,
   scrubValue,
-  SecretsNotConfiguredError,
 } from './secrets.js';
+import { emitEvent } from './events.js';
 
 // ---------------------------------------------------------------------------
 // Workflow definitions (v1) and the executor that runs them (ADR-002).
@@ -539,7 +539,7 @@ export function evaluateCondition(
  */
 export async function executeRun(runId: string): Promise<RunOutcome> {
   const { rows } = await pool.query(
-    `SELECT r.id, r.status, r.deadline_at, r.workflow_id, w.definition
+    `SELECT r.id, r.status, r.deadline_at, r.workflow_id, r.started_at, w.definition
      FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
      WHERE r.id = $1`,
     [runId],
@@ -551,25 +551,66 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
     return { kind: 'completed' }; // Already finished. Never execute a run twice.
   }
   const def = rows[0].definition as unknown;
+  const workflowId = rows[0].workflow_id as string;
+  // Run duration is measured from when the run was created, so it covers
+  // queue time and waits, not just the final execution segment.
+  const runStartedAt = new Date(rows[0].started_at as string).getTime();
+  // Observability (phase 3, decision 9): every execution entry is an
+  // event. The catch below is the backstop that guarantees a failed run
+  // is recorded failed (with a run_failed event) no matter which step or
+  // check threw, instead of leaving the run stuck in 'running'.
+  await emitEvent({ runId, workflowId, type: 'run_started' });
+  let outcome: RunOutcome;
+  try {
+    outcome = await executeRunBody(
+      runId,
+      def,
+      workflowId,
+      runStartedAt,
+      rows[0].deadline_at as string | null,
+    );
+  } catch (err) {
+    await pool.query(
+      `UPDATE workflow_runs SET status = 'failed', finished_at = now()
+       WHERE id = $1 AND status = 'running'`,
+      [runId],
+    );
+    await emitEvent({
+      runId,
+      workflowId,
+      type: 'run_failed',
+      durationMs: Date.now() - runStartedAt,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
+  }
+  // A waiting run is paused, not done: no success event, and the outcome
+  // propagates so the worker leaves the requeued job alone.
+  if (outcome.kind === 'waiting') return outcome;
+  await emitEvent({
+    runId,
+    workflowId,
+    type: 'run_succeeded',
+    durationMs: Date.now() - runStartedAt,
+  });
+  return outcome;
+}
+
+async function executeRunBody(
+  runId: string,
+  def: unknown,
+  workflowId: string,
+  runStartedAt: number,
+  initialDeadlineAt: string | null,
+): Promise<RunOutcome> {
   validateDefinition(def);
 
   // Secrets (phase 3, decision 7): loaded once per run and passed to every
   // step, so {{ secrets.NAME }} is interpolated at execution time only.
   // A workflow with no stored secrets loads nothing and needs no key. A
-  // missing key with stored secrets fails the run outright, with the reason
-  // in the worker log, instead of leaving the run stuck in 'running'.
-  let secrets = new Map<string, string>();
-  try {
-    secrets = await loadSecretsForWorkflow(rows[0].workflow_id as string);
-  } catch (err) {
-    if (err instanceof SecretsNotConfiguredError) {
-      await pool.query(
-        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
-        [runId],
-      );
-    }
-    throw err;
-  }
+  // missing key with stored secrets fails the run (the outer catch in
+  // executeRun records it failed) instead of leaving it stuck in 'running'.
+  const secrets = await loadSecretsForWorkflow(workflowId);
 
   // Run deadline (phase 3, decision 6): set once, when execution first
   // starts, from the definition's deadlineSeconds. Queue time does not
@@ -578,7 +619,7 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
   let runDeadline: number | undefined;
   const deadlineSeconds = (def as WorkflowDefinition).deadlineSeconds;
   if (deadlineSeconds !== undefined) {
-    if (rows[0].deadline_at === null) {
+    if (initialDeadlineAt === null) {
       const { rows: drows } = await pool.query(
         `UPDATE workflow_runs
          SET deadline_at = now() + make_interval(secs => $2)
@@ -588,7 +629,7 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
       );
       runDeadline = new Date(drows[0].deadline_at as string).getTime();
     } else {
-      runDeadline = new Date(rows[0].deadline_at as string).getTime();
+      runDeadline = new Date(initialDeadlineAt).getTime();
     }
   }
 
@@ -631,14 +672,48 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
         `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
         [runId],
       );
+      await emitEvent({
+        runId,
+        workflowId,
+        type: 'step_timeout',
+        stepId: step.id,
+        stepIndex: i,
+        error: message,
+      });
       throw new StepTimeoutError(message);
     }
     if (step.type === 'parallel') {
-      const outcome = await runParallelStep(runId, i, step, outputs, runDeadline);
+      // A parallel step is not an executeOneStep step, so its event is
+      // emitted here: succeeded when the join completes, failed when a
+      // branch failure (or a timeout) throws out of the join.
+      const parallelStarted = Date.now();
+      let outcome: RunOutcome | null;
+      try {
+        outcome = await runParallelStep(runId, i, step, outputs, runDeadline);
+      } catch (err) {
+        await emitEvent({
+          runId,
+          workflowId,
+          type: err instanceof StepTimeoutError ? 'step_timeout' : 'step_failed',
+          stepId: step.id,
+          stepIndex: i,
+          durationMs: Date.now() - parallelStarted,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
       if (outcome !== null) return outcome;
+      await emitEvent({
+        runId,
+        workflowId,
+        type: 'step_succeeded',
+        stepId: step.id,
+        stepIndex: i,
+        durationMs: Date.now() - parallelStarted,
+      });
       continue;
     }
-    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline, secrets);
+    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline, secrets, workflowId);
     if (outcome !== 'done' && outcome !== 'skipped') return outcome;
   }
 
@@ -665,7 +740,15 @@ async function executeOneStep(
   isBranch = false,
   runDeadline?: number,
   secrets: Map<string, string> = new Map(),
+  workflowId = '',
 ): Promise<'done' | 'skipped' | RunOutcome> {
+  const stepStarted = Date.now();
+  const eventBase = {
+    runId,
+    workflowId,
+    stepId: step.id,
+    stepIndex: ledgerIndex,
+  } as const;
   // The step's effective deadline is the earlier of its own timeout and
   // the run deadline. Both bound total wall time, all attempts included.
   // A timeout is a budget failure, never retried (see StepTimeoutError).
@@ -702,16 +785,33 @@ async function executeOneStep(
             OR step_executions.step_id <> EXCLUDED.step_id`,
       [runId, step.id, ledgerIndex, JSON.stringify(step.config ?? {})],
     );
+    await emitEvent({ ...eventBase, type: 'step_skipped', durationMs: Date.now() - stepStarted });
     return 'skipped';
   }
   // Wait steps pause the run durably instead of sleeping in the worker.
   // runWaitStep returns a 'waiting' outcome when it requeues the job
   // (the caller returns it at once), or null when the wait was already
   // recorded and this is the resume after it elapsed. A wait that would
-  // end past the deadline times out instead of starting.
+  // end past the deadline times out instead of starting. The wait is
+  // recorded succeeded when it requeues, so its event fires on the
+  // 'waiting' outcome; the resume pass emits nothing (already recorded).
   if (step.type === 'wait') {
-    const outcome = await runWaitStep(runId, ledgerIndex, step, outputs, deadline, deadlineLabel, isBranch);
-    if (outcome !== null) return outcome;
+    let outcome: RunOutcome | null;
+    try {
+      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, deadline, deadlineLabel, isBranch);
+    } catch (err) {
+      await emitEvent({
+        ...eventBase,
+        type: err instanceof StepTimeoutError ? 'step_timeout' : 'step_failed',
+        durationMs: Date.now() - stepStarted,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+    if (outcome !== null) {
+      await emitEvent({ ...eventBase, type: 'step_succeeded', durationMs: Date.now() - stepStarted });
+      return outcome;
+    }
     return 'done';
   }
   const maxAttempts = maxAttemptsFor(step);
@@ -766,6 +866,7 @@ async function executeOneStep(
           [runId],
         );
       }
+      await emitEvent({ ...eventBase, type: 'step_timeout', durationMs: Date.now() - stepStarted, error: message });
       throw new StepTimeoutError(message);
     }
     try {
@@ -791,6 +892,7 @@ async function executeOneStep(
         [stepExecId, JSON.stringify(scrubbedOutput)],
       );
       outputs.set(step.id, scrubbedOutput);
+      await emitEvent({ ...eventBase, type: 'step_succeeded', durationMs: Date.now() - stepStarted });
       return 'done';
     } catch (err) {
       // Scrub the error too: a failing URL can carry a secret in a query
@@ -824,6 +926,12 @@ async function executeOneStep(
             [runId],
           );
         }
+        await emitEvent({
+          ...eventBase,
+          type: err instanceof StepTimeoutError ? 'step_timeout' : 'step_failed',
+          durationMs: Date.now() - stepStarted,
+          error: message,
+        });
         throw new Error(
           `step "${step.id}" failed after ${attempt} attempt(s): ${message}`,
         );
@@ -846,6 +954,7 @@ async function executeOneStep(
             [runId],
           );
         }
+        await emitEvent({ ...eventBase, type: 'step_timeout', durationMs: Date.now() - stepStarted, error: message });
         throw new StepTimeoutError(message);
       }
       await sleep(delay);
@@ -1069,13 +1178,14 @@ export async function executeBranch(opts: {
   }
   // The run deadline bounds branch steps too: load it from the run row.
   const { rows: drows } = await pool.query(
-    `SELECT deadline_at FROM workflow_runs WHERE id = $1`,
+    `SELECT deadline_at, workflow_id FROM workflow_runs WHERE id = $1`,
     [runId],
   );
   const runDeadline =
     drows[0]?.deadline_at === null || drows[0]?.deadline_at === undefined
       ? undefined
       : new Date(drows[0].deadline_at as string).getTime();
+  const workflowId = drows[0]?.workflow_id as string;
   // Branch steps get the same secrets as main steps, loaded from the run.
   const secrets = await loadSecretsForRun(runId);
   try {
@@ -1088,6 +1198,7 @@ export async function executeBranch(opts: {
         true,
         runDeadline,
         secrets,
+        workflowId,
       );
       if (outcome !== 'done' && outcome !== 'skipped') return outcome;
     }

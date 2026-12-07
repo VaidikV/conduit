@@ -244,6 +244,30 @@ async function refreshDead() {
   });
 }
 
+async function refreshMetrics() {
+  const metrics = await api('/metrics');
+  const el = $('metricsList');
+  const fmtMs = (ms) => (ms === null || ms === undefined ? '-' : `${ms}ms`);
+  const rows = metrics.workflows.filter((w) => w.runs > 0);
+  el.innerHTML =
+    rows.length === 0
+      ? '<p class="empty">No runs yet.</p>'
+      : `<table>
+        <tr><th>Workflow</th><th>Runs</th><th>Failed</th><th>Avg</th><th>p95</th></tr>
+        ${rows
+          .map(
+            (w) => `<tr>
+              <td>${esc(w.workflowName)}</td>
+              <td>${esc(w.runs)}</td>
+              <td>${esc(w.failed)} (${Math.round(w.failureRate * 100)}%)</td>
+              <td>${fmtMs(w.avgDurationMs)}</td>
+              <td>${fmtMs(w.p95DurationMs)}</td>
+            </tr>`,
+          )
+          .join('')}
+      </table>`;
+}
+
 async function createWorkflow() {
   const name = $('wfName').value.trim();
   $('createError').textContent = '';
@@ -285,6 +309,7 @@ async function tick() {
   await refreshWorkflows().catch(() => {});
   await refreshRuns().catch(() => {});
   await refreshDead().catch(() => {});
+  await refreshMetrics().catch(() => {});
   if (state.selectedRun) {
     const status = await refreshRunDetail().catch(() => null);
     if (status === 'running') setTimeout(() => refreshRunDetail().catch(() => {}), 2000);

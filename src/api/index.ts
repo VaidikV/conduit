@@ -243,6 +243,85 @@ app.delete('/workflows/:id/secrets/:name', async (req, res) => {
   res.json({ deleted: req.params.name });
 });
 
+// Observability (phase 3, decision 9): per-workflow counts, durations, and
+// failure rates, aggregated from the run_events table. A workflow with no
+// runs appears with zeros. Optional ?workflowId= narrows to one workflow.
+app.get('/metrics', async (req, res) => {
+  const workflowId =
+    typeof req.query.workflowId === 'string' && req.query.workflowId.length > 0
+      ? req.query.workflowId
+      : null;
+  const where = workflowId ? 'WHERE w.id = $1' : '';
+  const params = workflowId ? [workflowId] : [];
+  const { rows } = await pool.query(
+    `SELECT w.id AS workflow_id, w.name AS workflow_name,
+       COUNT(*) FILTER (WHERE e.event_type = 'run_succeeded') AS runs_succeeded,
+       COUNT(*) FILTER (WHERE e.event_type = 'run_failed') AS runs_failed,
+       COUNT(*) FILTER (WHERE e.event_type IN ('step_succeeded', 'step_failed', 'step_skipped', 'step_timeout')) AS steps,
+       COUNT(*) FILTER (WHERE e.event_type = 'step_failed') AS step_failures,
+       COUNT(*) FILTER (WHERE e.event_type = 'step_timeout') AS timeouts,
+       COUNT(*) FILTER (WHERE e.event_type = 'step_skipped') AS steps_skipped,
+       ROUND(AVG(e.duration_ms) FILTER (WHERE e.event_type IN ('run_succeeded', 'run_failed')))::int AS avg_duration_ms,
+       ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY e.duration_ms) FILTER (WHERE e.event_type IN ('run_succeeded', 'run_failed')))::int AS p95_duration_ms
+     FROM workflows w
+     LEFT JOIN run_events e ON e.workflow_id = w.id
+     ${where}
+     GROUP BY w.id, w.name
+     ORDER BY w.name`,
+    params,
+  );
+  const dwhere = workflowId
+    ? `WHERE workflow_id = $1 AND event_type IN ('run_succeeded', 'run_failed')`
+    : `WHERE event_type IN ('run_succeeded', 'run_failed')`;
+  const { rows: drows } = await pool.query(
+    `SELECT ROUND(AVG(duration_ms))::int AS avg_ms,
+       ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms))::int AS p95_ms
+     FROM run_events
+     ${dwhere}`,
+    params,
+  );
+  const workflows = rows.map((r) => {
+    const succeeded = Number(r.runs_succeeded);
+    const failed = Number(r.runs_failed);
+    const runs = succeeded + failed;
+    return {
+      workflowId: r.workflow_id,
+      workflowName: r.workflow_name,
+      runs,
+      succeeded,
+      failed,
+      failureRate: runs === 0 ? 0 : failed / runs,
+      avgDurationMs: r.avg_duration_ms === null ? null : Number(r.avg_duration_ms),
+      p95DurationMs: r.p95_duration_ms === null ? null : Number(r.p95_duration_ms),
+      steps: Number(r.steps),
+      stepFailures: Number(r.step_failures),
+      timeouts: Number(r.timeouts),
+      stepsSkipped: Number(r.steps_skipped),
+    };
+  });
+  const totals = workflows.reduce(
+    (acc, w) => ({
+      runs: acc.runs + w.runs,
+      succeeded: acc.succeeded + w.succeeded,
+      failed: acc.failed + w.failed,
+      steps: acc.steps + w.steps,
+      stepFailures: acc.stepFailures + w.stepFailures,
+      timeouts: acc.timeouts + w.timeouts,
+    }),
+    { runs: 0, succeeded: 0, failed: 0, steps: 0, stepFailures: 0, timeouts: 0 },
+  );
+  res.json({
+    generatedAt: new Date().toISOString(),
+    workflows,
+    totals: {
+      ...totals,
+      failureRate: totals.runs === 0 ? 0 : totals.failed / totals.runs,
+      avgDurationMs: drows[0].avg_ms === null ? null : Number(drows[0].avg_ms),
+      p95DurationMs: drows[0].p95_ms === null ? null : Number(drows[0].p95_ms),
+    },
+  });
+});
+
 app.get('/workflows/:id/runs', async (req, res) => {
   const { rows } = await pool.query(
     `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at
