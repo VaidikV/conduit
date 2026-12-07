@@ -10,6 +10,13 @@ import {
   triggerWorkflow,
   validateDefinition,
 } from '../lib/executor.js';
+import {
+  encryptSecretValue,
+  validateSecretName,
+  validateSecretValue,
+  SecretsNotConfiguredError,
+  type EncryptedSecret,
+} from '../lib/secrets.js';
 
 /** Compare two secrets without leaking length or content through timing. */
 function secretsEqual(a: string, b: string): boolean {
@@ -160,6 +167,80 @@ app.post('/workflows/:id/trigger', async (req, res) => {
     workflowId: req.params.id,
     deduped: result.deduped,
   });
+});
+
+// Secrets (phase 3, decision 7): named values encrypted at rest with
+// envelope encryption, interpolated as {{ secrets.NAME }} at execution time
+// only. The value is accepted here and never returned by any endpoint: list
+// responses carry names and timestamps only, and the workflow responses
+// never include secrets at all.
+app.post('/workflows/:id/secrets', async (req, res) => {
+  const { rows } = await pool.query('SELECT id FROM workflows WHERE id = $1', [
+    req.params.id,
+  ]);
+  if (rows.length === 0) {
+    res.status(404).json({ error: 'workflow not found' });
+    return;
+  }
+  const { name, value } = req.body ?? {};
+  try {
+    validateSecretName(name);
+    validateSecretValue(value);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'invalid secret' });
+    return;
+  }
+  let encrypted: EncryptedSecret;
+  try {
+    encrypted = encryptSecretValue(value as string);
+  } catch (err) {
+    if (err instanceof SecretsNotConfiguredError) {
+      res.status(503).json({ error: err.message });
+      return;
+    }
+    throw err;
+  }
+  const { rows: srows } = await pool.query(
+    `INSERT INTO secrets (workflow_id, name, iv, ciphertext, wrapped_dek, wrapped_dek_iv)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (workflow_id, name) DO UPDATE
+       SET iv = EXCLUDED.iv,
+           ciphertext = EXCLUDED.ciphertext,
+           wrapped_dek = EXCLUDED.wrapped_dek,
+           wrapped_dek_iv = EXCLUDED.wrapped_dek_iv,
+           updated_at = now()
+     RETURNING name, created_at, updated_at`,
+    [req.params.id, name, encrypted.iv, encrypted.ciphertext, encrypted.wrappedDek, encrypted.wrappedDekIv],
+  );
+  res.status(201).json(srows[0]);
+});
+
+app.get('/workflows/:id/secrets', async (req, res) => {
+  const { rows } = await pool.query('SELECT id FROM workflows WHERE id = $1', [
+    req.params.id,
+  ]);
+  if (rows.length === 0) {
+    res.status(404).json({ error: 'workflow not found' });
+    return;
+  }
+  const { rows: srows } = await pool.query(
+    `SELECT name, created_at, updated_at FROM secrets
+     WHERE workflow_id = $1 ORDER BY name`,
+    [req.params.id],
+  );
+  res.json(srows);
+});
+
+app.delete('/workflows/:id/secrets/:name', async (req, res) => {
+  const { rowCount } = await pool.query(
+    `DELETE FROM secrets WHERE workflow_id = $1 AND name = $2`,
+    [req.params.id, req.params.name],
+  );
+  if (rowCount === 0) {
+    res.status(404).json({ error: 'secret not found' });
+    return;
+  }
+  res.json({ deleted: req.params.name });
 });
 
 app.get('/workflows/:id/runs', async (req, res) => {

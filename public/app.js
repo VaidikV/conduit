@@ -102,8 +102,56 @@ async function selectWorkflow(wfId) {
   $('detailCard').hidden = true;
   const wf = state.workflows.find((w) => w.id === wfId);
   $('runsTitle').textContent = wf ? `Runs: ${wf.name}` : 'Runs';
+  $('secretsCard').hidden = false;
+  await refreshSecrets();
   await refreshRuns();
   refreshWorkflows();
+}
+
+async function refreshSecrets() {
+  if (!state.selectedWf) return;
+  $('secretError').textContent = '';
+  const secrets = await api(`/workflows/${state.selectedWf}/secrets`);
+  const el = $('secretList');
+  el.innerHTML =
+    secrets.length === 0
+      ? '<p class="empty">No secrets yet.</p>'
+      : secrets
+          .map(
+            (s) => `<div class="row">
+              <div class="grow"><div class="name mono">${esc(s.name)}</div></div>
+              <button class="ghost deleteSecretBtn" data-name="${esc(s.name)}">Delete</button>
+            </div>`,
+          )
+          .join('');
+  el.querySelectorAll('.deleteSecretBtn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api(`/workflows/${state.selectedWf}/secrets/${encodeURIComponent(btn.dataset.name)}`, { method: 'DELETE' });
+        await refreshSecrets();
+      } catch (err) {
+        $('secretError').textContent = err.message;
+      }
+    });
+  });
+}
+
+async function saveSecret() {
+  $('secretError').textContent = '';
+  const name = $('secretName').value.trim();
+  const value = $('secretValue').value;
+  try {
+    await api(`/workflows/${state.selectedWf}/secrets`, {
+      method: 'POST',
+      body: JSON.stringify({ name, value }),
+    });
+    $('secretName').value = '';
+    $('secretValue').value = '';
+    await refreshSecrets();
+  } catch (err) {
+    $('secretError').textContent = err.message;
+  }
 }
 
 async function refreshRuns() {
@@ -229,6 +277,7 @@ async function createWorkflow() {
 }
 
 $('createBtn').addEventListener('click', createWorkflow);
+$('saveSecretBtn').addEventListener('click', saveSecret);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
 
 async function tick() {

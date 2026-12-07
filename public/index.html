@@ -170,6 +170,15 @@
       <h2 id="runsTitle">Runs</h2>
       <div id="runList"><p class="empty">Select a workflow to see its runs.</p></div>
     </section>
+    <section class="card" id="secretsCard" hidden>
+      <h2>Secrets</h2>
+      <p class="empty">Stored encrypted. Use as <span class="mono">{{ secrets.NAME }}</span> in a step.</p>
+      <div id="secretList"></div>
+      <input id="secretName" type="text" placeholder="NAME" autocomplete="off">
+      <input id="secretValue" type="password" placeholder="Value" autocomplete="off">
+      <button id="saveSecretBtn">Save secret</button>
+      <p class="error" id="secretError"></p>
+    </section>
     <section class="card" id="detailCard" hidden>
       <h2 id="detailTitle">Run</h2>
       <div id="runDetail"></div>

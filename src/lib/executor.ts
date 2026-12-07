@@ -9,6 +9,14 @@ import {
   retryDelayMs,
   sleep,
 } from './retry.js';
+import {
+  interpolateValue,
+  loadSecretsForRun,
+  loadSecretsForWorkflow,
+  scrubSecrets,
+  scrubValue,
+  SecretsNotConfiguredError,
+} from './secrets.js';
 
 // ---------------------------------------------------------------------------
 // Workflow definitions (v1) and the executor that runs them (ADR-002).
@@ -517,7 +525,7 @@ export function evaluateCondition(
  */
 export async function executeRun(runId: string): Promise<RunOutcome> {
   const { rows } = await pool.query(
-    `SELECT r.id, r.status, r.deadline_at, w.definition
+    `SELECT r.id, r.status, r.deadline_at, r.workflow_id, w.definition
      FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
      WHERE r.id = $1`,
     [runId],
@@ -530,6 +538,24 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
   }
   const def = rows[0].definition as unknown;
   validateDefinition(def);
+
+  // Secrets (phase 3, decision 7): loaded once per run and passed to every
+  // step, so {{ secrets.NAME }} is interpolated at execution time only.
+  // A workflow with no stored secrets loads nothing and needs no key. A
+  // missing key with stored secrets fails the run outright, with the reason
+  // in the worker log, instead of leaving the run stuck in 'running'.
+  let secrets = new Map<string, string>();
+  try {
+    secrets = await loadSecretsForWorkflow(rows[0].workflow_id as string);
+  } catch (err) {
+    if (err instanceof SecretsNotConfiguredError) {
+      await pool.query(
+        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+        [runId],
+      );
+    }
+    throw err;
+  }
 
   // Run deadline (phase 3, decision 6): set once, when execution first
   // starts, from the definition's deadlineSeconds. Queue time does not
@@ -598,7 +624,7 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
       if (outcome !== null) return outcome;
       continue;
     }
-    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline);
+    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline, secrets);
     if (outcome !== 'done' && outcome !== 'skipped') return outcome;
   }
 
@@ -624,6 +650,7 @@ async function executeOneStep(
   outputs: Map<string, unknown>,
   isBranch = false,
   runDeadline?: number,
+  secrets: Map<string, string> = new Map(),
 ): Promise<'done' | 'skipped' | RunOutcome> {
   // The step's effective deadline is the earlier of its own timeout and
   // the run deadline. Both bound total wall time, all attempts included.
@@ -728,17 +755,33 @@ async function executeOneStep(
       throw new StepTimeoutError(message);
     }
     try {
-      const output = await runStep(runId, ledgerIndex, step, deadline);
+      // Secrets are interpolated into a copy of the step, at execution time
+      // only: the ledger input recorded above keeps the raw config with its
+      // {{ secrets.NAME }} placeholders, so no secret value is ever stored.
+      // An unknown reference fails the step (not retried: it would fail
+      // identically) with the name in the error, never the value.
+      const execStep: StepDefinition = {
+        ...step,
+        config: interpolateValue(step.config, secrets) as Record<string, unknown>,
+      };
+      const output = await runStep(runId, ledgerIndex, execStep, deadline);
+      // Scrub the output before recording it: an endpoint that echoes a
+      // header or a query param back would otherwise leak the secret value
+      // into the ledger. The in-memory output is scrubbed too, so later
+      // steps and conditions only ever see the redacted form.
+      const scrubbedOutput = scrubValue(output, secrets);
       await pool.query(
         `UPDATE step_executions
          SET status = 'succeeded', output = $2, finished_at = now()
          WHERE id = $1`,
-        [stepExecId, JSON.stringify(output)],
+        [stepExecId, JSON.stringify(scrubbedOutput)],
       );
-      outputs.set(step.id, output);
+      outputs.set(step.id, scrubbedOutput);
       return 'done';
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      // Scrub the error too: a failing URL can carry a secret in a query
+      // param, and the message must never reach the ledger or a log raw.
+      const message = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
       const giveUp = attempt >= maxAttempts || !isRetryable(err);
       // Record the failed attempt before deciding. If the worker crashes
       // during the backoff sleep below, resume finds a 'failed' row and
@@ -1019,6 +1062,8 @@ export async function executeBranch(opts: {
     drows[0]?.deadline_at === null || drows[0]?.deadline_at === undefined
       ? undefined
       : new Date(drows[0].deadline_at as string).getTime();
+  // Branch steps get the same secrets as main steps, loaded from the run.
+  const secrets = await loadSecretsForRun(runId);
   try {
     for (let j = 0; j < steps.length; j++) {
       const outcome = await executeOneStep(
@@ -1028,6 +1073,7 @@ export async function executeBranch(opts: {
         outputs,
         true,
         runDeadline,
+        secrets,
       );
       if (outcome !== 'done' && outcome !== 'skipped') return outcome;
     }
