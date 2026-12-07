@@ -54,6 +54,8 @@ curl localhost:3000/runs/<runId>   # steps, attempts, outputs, errors
 
 The `heartbeat` workflow fires every minute on its own, so you can watch the scheduler enqueue without touching anything. A local receiver for the seed workflows lives in `scripts/receiver.mjs`.
 
+Named secrets are opt-in: set `CONDUIT_SECRETS_KEY` in `.env` to a base64 32-byte key (generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`), then store a secret with `POST /workflows/:id/secrets` and use it as `{{ secrets.NAME }}` in a step. Without the key, everything else works and secrets simply cannot be created.
+
 A minimal workflow looks like this:
 
 ```json
@@ -95,6 +97,10 @@ The queue is the interesting part: a claimed job is a row, a bell is a notificat
 | `GET /runs/:id` | Run plus its step executions |
 | `GET /jobs?status=dead` | Dead-letter queue |
 | `POST /jobs/:id/replay` | Replay a dead job with fresh budgets |
+| `GET /metrics` | Per-workflow runs, failure rate, average and p95 duration (`?workflowId=` narrows to one) |
+| `POST /workflows/:id/secrets` | Create or replace a named secret (the value is never returned) |
+| `GET /workflows/:id/secrets` | List a workflow's secret names |
+| `DELETE /workflows/:id/secrets/:name` | Delete a secret |
 
 ## Deploy
 
@@ -108,6 +114,6 @@ fly deploy --config infra/fly/scheduler.toml
 
 ## Status
 
-Public and early. Phase 1 (first workflow end to end) and Phase 2 (durability: retries, backoff, heartbeats, reaper, dead letters, scheduler safety, polling fallback) are done. Phase 3 (expressiveness and operability) is in progress: branching and the web UI are shipped, and waits, parallel steps, webhook triggers, timeouts, secrets, concurrency limits, and observability are coming next.
+Public and early. Phase 1 (first workflow end to end) and Phase 2 (durability: retries, backoff, heartbeats, reaper, dead letters, scheduler safety, polling fallback) are done. Phase 3 (expressiveness and operability) is done too: all nine decisions shipped 2026-12-07 in a single-day speedrun, branching, web UI, waits, parallel steps, webhook triggers, timeouts, secrets, concurrency limits, and observability, each verified against real Postgres before it landed.
 
 This is a learning project first. It will be useful second. Both are on purpose.
