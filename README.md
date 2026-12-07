@@ -11,6 +11,7 @@ A self-hosted workflow automation engine, built from scratch to learn systems en
 - **Branching.** A step can carry an `if` condition that reads an earlier step's output (`bodyJson.ok`, a status code, a score). A false condition records the step as `skipped`, never as a failure.
 - **Waits.** A `wait` step pauses the run for a number of seconds without holding a worker: the job is requeued with a future `run_at` and picked up when due.
 - **Parallel steps.** A `parallel` step fans out into branches that run as child jobs on any worker, then joins when all finish, or fails fast on the first branch failure. Parallelism scales with the worker pool: one worker runs branches in turn, more workers run them at the same time.
+- **Webhook triggers.** A workflow with a `webhook` trigger starts from `POST /workflows/:id/trigger`, authenticated by a per-workflow secret shown once at creation, and deduplicated by event id so a retried delivery starts exactly one run.
 - **Durable execution.** Every step is recorded in a ledger. A worker can die mid-run and the next worker resumes where it stopped instead of starting over.
 - **Retries that respect the server.** Network errors, timeouts, 408, 429, and 5xx retry with exponential backoff and jitter. `Retry-After` on 429 is honored. Other 4xx fail fast.
 - **Idempotency keys.** Every HTTP step sends a deterministic `Idempotency-Key` so a retried request is not applied twice by a receiver that honors it.
@@ -85,6 +86,7 @@ The queue is the interesting part: a claimed job is a row, a bell is a notificat
 | `GET /workflows` | List workflows |
 | `POST /workflows` | Create a workflow (definition is validated) |
 | `POST /workflows/:id/run` | Start a run, returns `runId` |
+| `POST /workflows/:id/trigger` | Start a webhook-triggered run (secret header, deduped by event id) |
 | `GET /workflows/:id/runs` | Recent runs for a workflow |
 | `GET /runs/:id` | Run plus its step executions |
 | `GET /jobs?status=dead` | Dead-letter queue |

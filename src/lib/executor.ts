@@ -330,6 +330,74 @@ export async function scheduleRun(
   }
 }
 
+export interface TriggerResult {
+  runId: string;
+  /** Null when deduped: the original run (and its job) already exists. */
+  jobId: string | null;
+  deduped: boolean;
+}
+
+/**
+ * Start a run from an inbound webhook delivery, deduplicated by event id.
+ *
+ * With no event id there is nothing to dedupe on, so every delivery starts
+ * a run. With one, the run and its dedupe record are created in one
+ * transaction: a retried delivery finds the existing record, rolls its own
+ * run back, and returns the original run instead of starting a second one.
+ * Two racing deliveries with the same event id serialize on the unique
+ * (workflow_id, event_id) key, so exactly one run survives.
+ */
+export async function triggerWorkflow(opts: {
+  workflowId: string;
+  workflowName: string;
+  eventId?: string;
+  input?: unknown;
+}): Promise<TriggerResult> {
+  if (opts.eventId === undefined) {
+    const { runId, jobId } = await scheduleRun({
+      workflowId: opts.workflowId,
+      workflowName: opts.workflowName,
+      trigger: 'webhook',
+      input: opts.input ?? {},
+    });
+    return { runId, jobId, deduped: false };
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { runId, jobId } = await scheduleRun(
+      {
+        workflowId: opts.workflowId,
+        workflowName: opts.workflowName,
+        trigger: 'webhook',
+        input: opts.input ?? {},
+      },
+      client,
+    );
+    const { rows: drows } = await client.query(
+      `INSERT INTO webhook_deliveries (workflow_id, event_id, run_id)
+       VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING run_id`,
+      [opts.workflowId, opts.eventId, runId],
+    );
+    if (drows.length === 0) {
+      await client.query('ROLLBACK');
+      const { rows: erows } = await pool.query(
+        `SELECT run_id FROM webhook_deliveries WHERE workflow_id = $1 AND event_id = $2`,
+        [opts.workflowId, opts.eventId],
+      );
+      return { runId: erows[0].run_id as string, jobId: null, deduped: true };
+    }
+    await client.query('COMMIT');
+    await pool.query(`SELECT pg_notify('jobs', 'default')`);
+    return { runId, jobId, deduped: false };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * Branch conditions (phase 3, decision 1).
  *

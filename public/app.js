@@ -213,6 +213,14 @@ async function createWorkflow() {
     });
     $('wfName').value = '';
     $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
+    // A webhook workflow's secret is shown once, at creation.
+    if (wf.webhook_secret) {
+      $('webhookUrl').textContent = `${location.origin}/workflows/${wf.id}/trigger`;
+      $('webhookSecret').textContent = wf.webhook_secret;
+      $('webhookSecretBox').hidden = false;
+    } else {
+      $('webhookSecretBox').hidden = true;
+    }
     await refreshWorkflows();
     selectWorkflow(wf.id);
   } catch (err) {
