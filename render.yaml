@@ -1,0 +1,44 @@
+# Render blueprint for the complete app.
+# The database is NOT Render Postgres (free Render Postgres expires after 30
+# days). Create a free Neon Postgres database and set DATABASE_URL in the
+# Render dashboard (or as a shared environment group) before deploying.
+# Costs on Render: API free (spins down after 15 min idle), worker Starter
+# $7/mo, scheduler cron billed per second while it runs (pennies per month).
+services:
+  - type: web
+    name: conduit-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerCommand: npx tsx src/api/index.ts
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+
+  - type: worker
+    name: conduit-worker
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerCommand: npx tsx src/worker/index.ts
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+
+  - type: cron
+    name: conduit-scheduler
+    runtime: docker
+    plan: starter
+    schedule: "* * * * *"
+    dockerfilePath: ./Dockerfile
+    dockerCommand: npx tsx src/scheduler/index.ts --once
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false

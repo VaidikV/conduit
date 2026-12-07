@@ -1,0 +1,20 @@
+# Fly.io: worker service. Consumes the queue, executes runs. No public port.
+# Deploy with (from the repo root): fly deploy --config infra/fly/worker.toml
+# Secrets (set once): fly secrets set DATABASE_URL=<neon url> --config infra/fly/worker.toml
+app = "conduit-worker"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+
+# No http_service: this machine never serves traffic.
+# The Dockerfile CMD is overridden below to run the worker instead of the API.
+[processes]
+  app = "npx tsx src/worker/index.ts"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

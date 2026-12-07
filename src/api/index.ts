@@ -156,7 +156,7 @@ app.post('/jobs/:id/replay', async (req, res) => {
   res.json(rows[0]);
 });
 
-const port = Number(process.env.API_PORT ?? 3000);
+const port = Number(process.env.PORT ?? process.env.API_PORT ?? 3000);
 app.listen(port, () => {
   console.log(`[api] listening on :${port}`);
 });

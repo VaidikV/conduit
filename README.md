@@ -88,6 +88,16 @@ The queue is the interesting part: a claimed job is a row, a bell is a notificat
 | `GET /jobs?status=dead` | Dead-letter queue |
 | `POST /jobs/:id/replay` | Replay a dead job with fresh budgets |
 
+## Deploy
+
+The complete app (API, worker, scheduler, Postgres) runs on any host that runs containers. See [`docs/deploy.md`](docs/deploy.md) for the full guide. Short version: Fly.io is the cheapest always-on option (about $6.57 a month for three small machines, plus a free Neon Postgres database), and Render is the simplest (about $7 a month for the worker, API free).
+
+```sh
+fly deploy --config infra/fly/api.toml
+fly deploy --config infra/fly/worker.toml
+fly deploy --config infra/fly/scheduler.toml
+```
+
 ## Status
 
 Public and early. Phase 1 (first workflow end to end) and Phase 2 (durability: retries, backoff, heartbeats, reaper, dead letters, scheduler safety, polling fallback) are done. Phase 3 (expressiveness and operability) is in progress: branching and the web UI are shipped, and waits, parallel steps, webhook triggers, timeouts, secrets, concurrency limits, and observability are coming next.

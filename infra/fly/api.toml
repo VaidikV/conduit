@@ -1,0 +1,23 @@
+# Fly.io: API service. One shared-cpu-1x 256MB machine, always on.
+# Deploy with: fly deploy --config infra/fly/api.toml
+# Secrets (set once): fly secrets set DATABASE_URL=<neon url> --config infra/fly/api.toml
+app = "conduit-api"
+primary_region = "iad"
+
+[build]
+  # Run fly deploy from the repo root; the context is the repo root.
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

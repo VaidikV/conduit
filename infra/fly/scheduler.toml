@@ -1,0 +1,18 @@
+# Fly.io: scheduler service. Fires due cron ticks. No public port.
+# Deploy with (from the repo root): fly deploy --config infra/fly/scheduler.toml
+# Secrets (set once): fly secrets set DATABASE_URL=<neon url> --config infra/fly/scheduler.toml
+app = "conduit-scheduler"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+
+[processes]
+  app = "npx tsx src/scheduler/index.ts"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

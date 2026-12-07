@@ -93,6 +93,14 @@ async function tick(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // --once runs a single sweep and exits. It is the mode a cron job uses:
+  // Render cron (or any external scheduler) starts the process once a
+  // minute instead of keeping a scheduler alive forever.
+  if (process.argv.includes('--once')) {
+    console.log('[scheduler] running one sweep');
+    await tick();
+    return;
+  }
   console.log('[scheduler] starting, tick every 10s');
   for (;;) {
     try {
