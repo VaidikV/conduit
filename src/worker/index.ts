@@ -12,20 +12,22 @@ import {
   reapExpiredJobs,
   renewLease,
 } from '../lib/queue.js';
-import { executeRun } from '../lib/executor.js';
+import { executeRun, type RunOutcome } from '../lib/executor.js';
 
 const workerId = `worker-${randomUUID().slice(0, 8)}`;
 let draining = false;
 
-async function execute(kind: string, payload: Record<string, unknown>): Promise<void> {
+async function execute(
+  kind: string,
+  payload: Record<string, unknown>,
+): Promise<RunOutcome | undefined> {
   if (kind === 'workflow_run') {
     const runId = payload.runId;
     if (typeof runId !== 'string') {
       throw new Error('workflow_run job is missing payload.runId');
     }
     console.log(`[${workerId}] executing run ${runId}`);
-    await executeRun(runId);
-    return;
+    return executeRun(runId);
   }
   throw new Error(`unknown job kind: ${kind}`);
 }
@@ -66,7 +68,16 @@ async function drain(): Promise<void> {
         );
       }, HEARTBEAT_INTERVAL_MS);
       try {
-        await execute(job.kind, job.payload);
+        const outcome = await execute(job.kind, job.payload);
+        if (outcome?.kind === 'waiting') {
+          // The executor requeued this job with a future run_at: the run
+          // is paused, not done. Do not finish the job; the queue's poll
+          // picks it up when it is due.
+          console.log(
+            `[${workerId}] job ${job.id} waiting until ${outcome.resumeAt.toISOString()}`,
+          );
+          continue;
+        }
         if (await finishJob(job.id, 'succeeded', workerId)) {
           console.log(`[${workerId}] job ${job.id} succeeded`);
         } else {

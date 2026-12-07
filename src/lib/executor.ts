@@ -13,9 +13,19 @@ import {
 // Workflow definitions (v1) and the executor that runs them (ADR-002).
 //
 // A definition is a versioned JSON recipe: a trigger plus a linear list of
-// steps. v1 knows exactly one node type, http_request. Branching, loops, and
-// more node types come later; the version field is how future code tells
-// old recipes from new ones.
+// steps. v1 knows two node types: http_request and wait (phase 3, decision
+// 3). The version field is how future code tells old recipes from new ones.
+export interface WaitConfig {
+  /** Seconds to pause. Positive, at most MAX_WAIT_SECONDS (one day). */
+  seconds: number;
+}
+
+export const MAX_WAIT_SECONDS = 86_400;
+
+/** What executeRun reports back: the run finished, or it is paused on a wait. */
+export type RunOutcome =
+  | { kind: 'completed' }
+  | { kind: 'waiting'; resumeAt: Date };
 // ---------------------------------------------------------------------------
 
 export interface HttpRequestConfig {
@@ -51,7 +61,7 @@ export interface WorkflowDefinition {
   steps?: StepDefinition[];
 }
 
-const KNOWN_NODE_TYPES = new Set(['http_request']);
+const KNOWN_NODE_TYPES = new Set(['http_request', 'wait']);
 const KNOWN_TRIGGER_TYPES = new Set(['cron', 'manual', 'webhook']);
 const CONDITION_OPS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'exists']);
 const MAX_BODY_CHARS = 32_768;
@@ -124,6 +134,22 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
       if (refIdx >= i) {
         throw new Error(
           `step "${step.id}": if.step "${String(cond.step)}" must come before this step`,
+        );
+      }
+    }
+    // Wait steps (phase 3, decision 3): config.seconds must be a positive
+    // number, at most one day. No upper bound on usefulness, but a bound
+    // keeps a typo (seconds: 999999999) from parking a run for decades.
+    if (step.type === 'wait') {
+      const seconds = (step.config as Record<string, unknown> | undefined)?.seconds;
+      if (
+        typeof seconds !== 'number' ||
+        !Number.isFinite(seconds) ||
+        seconds <= 0 ||
+        seconds > MAX_WAIT_SECONDS
+      ) {
+        throw new Error(
+          `step "${step.id}": config.seconds must be a number between 0 and ${MAX_WAIT_SECONDS}`,
         );
       }
     }
@@ -281,8 +307,14 @@ export function evaluateCondition(
  * (see 003_step_identity.sql); a stale row left behind by a crashed worker
  * is reset and the step re-executed. A second call for a finished run is
  * still a no-op: finished runs are never executed twice.
+ *
+ * Waiting (phase 3, decision 3): a `wait` step does not sleep in the worker.
+ * It records itself succeeded with a resumeAt, requeues its job with
+ * run_at in the future, and returns a 'waiting' outcome. The worker then
+ * moves on without finishing the job, and the queue's poll (or a bell)
+ * picks the job up when it is due. The run stays 'running' throughout.
  */
-export async function executeRun(runId: string): Promise<void> {
+export async function executeRun(runId: string): Promise<RunOutcome> {
   const { rows } = await pool.query(
     `SELECT r.id, r.status, w.definition
      FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
@@ -293,7 +325,7 @@ export async function executeRun(runId: string): Promise<void> {
     throw new Error(`run not found: ${runId}`);
   }
   if (rows[0].status !== 'running') {
-    return; // Already finished. Never execute a run twice.
+    return { kind: 'completed' }; // Already finished. Never execute a run twice.
   }
   const def = rows[0].definition as unknown;
   validateDefinition(def);
@@ -335,6 +367,15 @@ export async function executeRun(runId: string): Promise<void> {
               OR step_executions.step_id <> EXCLUDED.step_id`,
         [runId, step.id, i, JSON.stringify(step.config ?? {})],
       );
+      continue;
+    }
+    // Wait steps pause the run durably instead of sleeping in the worker.
+    // runWaitStep returns a 'waiting' outcome when it requeues the job
+    // (executeRun returns it at once), or null when the wait was already
+    // recorded and this is the resume after it elapsed.
+    if (step.type === 'wait') {
+      const outcome = await runWaitStep(runId, i, step, outputs);
+      if (outcome !== null) return outcome;
       continue;
     }
     const maxAttempts = maxAttemptsFor(step);
@@ -418,6 +459,109 @@ export async function executeRun(runId: string): Promise<void> {
     `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`,
     [runId],
   );
+  return { kind: 'completed' };
+}
+
+/**
+ * Execute a `wait` step: pause the run without holding a worker.
+ *
+ * The durable path: record the step succeeded with its resumeAt, and in
+ * the same transaction requeue the job that is currently executing this run
+ * with run_at set in the future. Either both happen or neither does, so
+ * the run can never be left with a recorded wait and no job to resume it.
+ * The worker sees the 'waiting' outcome and moves on without finishing
+ * the job; the queue's poll picks the job up when it is due (at most one
+ * poll interval late).
+ *
+ * Two fallbacks keep the function total. If the wait was already recorded
+ * (a resume after the wait elapsed, or a re-run of an already-waited step),
+ * there is nothing to do: return null and the loop continues past the step.
+ * If no live job is found for the run (executeRun called directly, outside
+ * a worker), sleep in-process instead: the wait is still honored, it just
+ * holds the caller. That path never happens in production.
+ */
+async function runWaitStep(
+  runId: string,
+  stepIndex: number,
+  step: StepDefinition,
+  outputs: Map<string, unknown>,
+): Promise<RunOutcome | null> {
+  const seconds = (step.config as unknown as WaitConfig).seconds;
+  const resumeAt = new Date(Date.now() + seconds * 1000);
+  const output = { waitedSeconds: seconds, resumeAt: resumeAt.toISOString() };
+
+  const { rows: jrows } = await pool.query(
+    `SELECT id FROM jobs
+     WHERE payload->>'runId' = $1 AND status IN ('claimed', 'running')
+     ORDER BY created_at DESC LIMIT 1`,
+    [runId],
+  );
+  if (jrows.length === 0) {
+    // No live job: sleep in-process, then record the step succeeded.
+    await sleep(seconds * 1000);
+    await pool.query(
+      `INSERT INTO step_executions (run_id, step_id, step_index, input, status, output, started_at, finished_at)
+       VALUES ($1, $2, $3, $4, 'succeeded', $5, now(), now())
+       ON CONFLICT (run_id, step_index) DO UPDATE
+         SET step_id = EXCLUDED.step_id,
+             status = 'succeeded',
+             input = EXCLUDED.input,
+             output = EXCLUDED.output,
+             error = NULL,
+             started_at = now(),
+             finished_at = now()
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+            OR step_executions.step_id <> EXCLUDED.step_id`,
+      [runId, step.id, stepIndex, JSON.stringify(step.config ?? {}), JSON.stringify(output)],
+    );
+    outputs.set(step.id, output);
+    return null;
+  }
+
+  const jobId = jrows[0].id as string;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: srows } = await client.query(
+      `INSERT INTO step_executions (run_id, step_id, step_index, input, status, output, started_at, finished_at)
+       VALUES ($1, $2, $3, $4, 'succeeded', $5, now(), now())
+       ON CONFLICT (run_id, step_index) DO UPDATE
+         SET step_id = EXCLUDED.step_id,
+             status = 'succeeded',
+             input = EXCLUDED.input,
+             output = EXCLUDED.output,
+             error = NULL,
+             started_at = now(),
+             finished_at = now()
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+            OR step_executions.step_id <> EXCLUDED.step_id
+       RETURNING id`,
+      [runId, step.id, stepIndex, JSON.stringify(step.config ?? {}), JSON.stringify(output)],
+    );
+    if (srows.length === 0) {
+      // Already recorded: this is the resume after the wait elapsed.
+      await client.query('ROLLBACK');
+      return null;
+    }
+    await client.query(
+      `UPDATE jobs
+       SET status = 'queued',
+           claimed_by = NULL,
+           claimed_at = NULL,
+           lease_expires_at = NULL,
+           run_at = $2,
+           updated_at = now()
+       WHERE id = $1`,
+      [jobId, resumeAt],
+    );
+    await client.query('COMMIT');
+    return { kind: 'waiting', resumeAt };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 async function runStep(runId: string, stepIndex: number, step: StepDefinition): Promise<unknown> {
