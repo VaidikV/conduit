@@ -39,16 +39,39 @@ Then, in your checkout (or a fresh clone):
 ```sh
 git pull
 npm install
-./scripts/dev.sh
+DATABASE_URL=postgresql://$(whoami)@localhost:5432/conduit ./scripts/dev.sh
 ```
 
 That runs migrations and seeds, then starts the API, worker, and scheduler. Open http://localhost:3000. Stop with Ctrl-C.
 
-If Postgres runs under a different user, set the connection string first:
+The `DATABASE_URL` part matters: Homebrew Postgres runs as your macOS user, and there is no `conduit` role, so the default connection string in `dev.sh` would fail. `$(whoami)` fills in your username.
+
+## Path B (no Homebrew): Postgres.app
+
+No package manager needed. Install Postgres.app (download, drag to Applications, open it, click Start) and Node.js LTS (download the macOS installer, double-click).
+
+Postgres.app does not put its command line tools on PATH, so `createdb` will say command not found until you add them. Run this once, then open a new terminal:
 
 ```sh
-DATABASE_URL=postgresql://<user>@localhost:5432/conduit ./scripts/dev.sh
+sudo mkdir -p /etc/paths.d && echo /Applications/Postgres.app/Contents/Versions/latest/bin | sudo tee /etc/paths.d/postgresapp
 ```
+
+Then:
+
+```sh
+createdb conduit
+```
+
+Then, in your checkout (or a fresh clone):
+
+```sh
+npm install
+DATABASE_URL=postgresql://$(whoami)@localhost:5432/conduit ./scripts/dev.sh
+```
+
+Same app at http://localhost:3000.
+
+The `DATABASE_URL` part matters: Postgres.app runs as your macOS user, and there is no `conduit` role, so the default connection string in `dev.sh` would fail. `$(whoami)` fills in your username.
 
 ## What to try
 
