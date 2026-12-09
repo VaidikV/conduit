@@ -304,6 +304,25 @@ function validateStep(step: StepDefinition, earlierIds: Set<string>): void {
       );
     }
   }
+  // Per-attempt fetch timeout (phase 3, decision 6): milliseconds, at
+  // most one hour. An invalid value (0, negative) aborts every fetch at
+  // once and burns the whole retry budget on a config error, so reject it
+  // at creation instead of failing the run slowly.
+  if (s.type === 'http_request') {
+    const timeoutMs = (s.config as Record<string, unknown> | undefined)?.timeoutMs;
+    if (timeoutMs !== undefined) {
+      if (
+        typeof timeoutMs !== 'number' ||
+        !Number.isFinite(timeoutMs) ||
+        timeoutMs <= 0 ||
+        timeoutMs > 3_600_000
+      ) {
+        throw new Error(
+          `step "${s.id}": config.timeoutMs must be a number between 0 and 3600000`,
+        );
+      }
+    }
+  }
   // Optional retry policy: { "maxAttempts": 3 }. Bounds keep one step from
   // wedging a worker: at least 1 (no retries), at most 10.
   const retry = (s.config as Record<string, unknown> | undefined)?.retry;
@@ -647,6 +666,18 @@ async function executeRunBody(
     outputs.set(o.step_id as string, o.output as unknown);
   }
 
+  // Steps already recorded succeeded or skipped stay done on resume: the
+  // run deadline must not fail a run for work that is already finished.
+  // Without this, a run resumed after its deadline (the crash window
+  // between the last step succeeding and the run row updating) was marked
+  // failed even though every step had completed.
+  const { rows: crows } = await pool.query(
+    `SELECT step_id FROM step_executions
+     WHERE run_id = $1 AND status IN ('succeeded', 'skipped')`,
+    [runId],
+  );
+  const completedSteps = new Set(crows.map((r) => r.step_id as string));
+
   for (let i = 0; i < (def.steps ?? []).length; i++) {
     const step = (def.steps as StepDefinition[])[i];
     // The run deadline is checked before every step: no step starts once
@@ -654,7 +685,7 @@ async function executeRunBody(
     // own timeout and this deadline while it runs. The timeout is recorded
     // on the step that never got to run, so the ledger shows the reason
     // instead of a bare failed run.
-    if (runDeadline !== undefined && Date.now() > runDeadline) {
+    if (runDeadline !== undefined && Date.now() > runDeadline && !completedSteps.has(step.id)) {
       const message = `run deadline exceeded after ${deadlineSeconds}s (step "${step.id}" never started)`;
       await pool.query(
         `INSERT INTO step_executions (run_id, step_id, step_index, input, status, error, started_at, finished_at)
@@ -1286,6 +1317,21 @@ async function runWaitStep(
   const seconds = (step.config as unknown as WaitConfig).seconds;
   const resumeAt = new Date(Date.now() + seconds * 1000);
   const output = { waitedSeconds: seconds, resumeAt: resumeAt.toISOString() };
+
+  // A wait that already elapsed is done: on resume, return at once without
+  // re-checking the deadline. The deadline binds work still to do, not work
+  // already finished; without this, a run whose last step is a wait and
+  // whose deadline passed while it was parked would be failed on resume
+  // even though every step had completed.
+  const { rows: wrows } = await pool.query(
+    `SELECT output FROM step_executions
+     WHERE run_id = $1 AND step_index = $2 AND step_id = $3 AND status = 'succeeded'`,
+    [runId, stepIndex, step.id],
+  );
+  if (wrows.length > 0) {
+    outputs.set(step.id, wrows[0].output as unknown);
+    return null;
+  }
 
   // A wait that would end past the deadline never starts: it times out now
   // instead of parking the run past its budget. The step is recorded failed
