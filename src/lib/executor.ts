@@ -1,5 +1,6 @@
 import pool from './db.js';
 import type { PoolClient } from 'pg';
+import { CronExpressionParser } from 'cron-parser';
 import {
   DEFAULT_MAX_ATTEMPTS,
   MAX_ALLOWED_ATTEMPTS,
@@ -136,6 +137,20 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
   const trigger = d.trigger as Record<string, unknown> | undefined;
   if (trigger?.type !== undefined && !KNOWN_TRIGGER_TYPES.has(String(trigger.type))) {
     throw new Error(`unknown trigger type: ${String(trigger.type)}`);
+  }
+  // A cron trigger needs a parseable expression. Before this check, a bad
+  // cron was accepted at creation and then silently skipped by the
+  // scheduler on every tick, so the workflow looked fine and never fired.
+  if (trigger?.type === 'cron') {
+    const cron = trigger.cron;
+    if (typeof cron !== 'string' || cron.length === 0) {
+      throw new Error('cron trigger requires a cron expression');
+    }
+    try {
+      CronExpressionParser.parse(cron);
+    } catch {
+      throw new Error(`invalid cron expression: ${JSON.stringify(cron)}`);
+    }
   }
   // Overall run deadline (phase 3, decision 6): seconds from when execution
   // first starts, at most one day.

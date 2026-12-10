@@ -134,6 +134,106 @@ app.post('/workflows', async (req, res) => {
   );
 });
 
+// Workflow update (phase 4, item 2): a workflow can be changed after
+// creation without recreating it and losing its id and history. Any of
+// name, definition, and webhookSecret may be updated; at least one must be
+// present. A definition replace is validated exactly like creation,
+// including the cron expression. The executor reads the definition live
+// from the workflows table when a run starts (and again on resume), so an
+// update takes effect for the next run and for any queued run that has not
+// started yet; a run already executing keeps the definition it loaded.
+// Changing the definition resets next_run_at: the old schedule is
+// meaningless under the new trigger, and the scheduler treats NULL as due
+// and computes the next occurrence from now. Changing away from a webhook
+// trigger clears the stored secret; changing to one keeps the existing
+// secret, or generates one (returned once, like creation) when there is
+// none. A stored secret is never returned, only a newly set one.
+app.patch('/workflows/:id', async (req, res) => {
+  const { name, definition, webhookSecret } = req.body ?? {};
+  const hasName = name !== undefined;
+  const hasDefinition = definition !== undefined;
+  const hasSecret = webhookSecret !== undefined;
+  if (!hasName && !hasDefinition && !hasSecret) {
+    res.status(400).json({ error: 'nothing to update: pass name, definition, or webhookSecret' });
+    return;
+  }
+  if (hasName && (typeof name !== 'string' || name.length === 0)) {
+    res.status(400).json({ error: 'name must be a non-empty string' });
+    return;
+  }
+  if (hasDefinition) {
+    try {
+      validateDefinition(definition);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'invalid definition' });
+      return;
+    }
+  }
+  if (
+    hasSecret &&
+    (typeof webhookSecret !== 'string' ||
+      webhookSecret.length === 0 ||
+      webhookSecret.length > 255)
+  ) {
+    res.status(400).json({ error: 'webhookSecret must be a non-empty string of at most 255 characters' });
+    return;
+  }
+  const { rows } = await pool.query(
+    'SELECT id, name, definition, webhook_secret FROM workflows WHERE id = $1',
+    [req.params.id],
+  );
+  if (rows.length === 0) {
+    res.status(404).json({ error: 'workflow not found' });
+    return;
+  }
+  const wf = rows[0] as Record<string, unknown>;
+  const newDefinition = (hasDefinition ? definition : wf.definition) as {
+    trigger?: { type?: string };
+  };
+  const newTrigger = newDefinition.trigger?.type;
+  const oldTrigger = (wf.definition as { trigger?: { type?: string } }).trigger?.type;
+  if (hasSecret && newTrigger !== 'webhook') {
+    res.status(400).json({ error: 'webhookSecret only applies to webhook-triggered workflows' });
+    return;
+  }
+  let secret: string | null = wf.webhook_secret as string | null;
+  let secretIsNew = false;
+  if (newTrigger === 'webhook') {
+    if (hasSecret) {
+      secret = webhookSecret as string;
+      secretIsNew = true;
+    } else if (secret === null) {
+      secret = randomBytes(32).toString('hex');
+      secretIsNew = true;
+    }
+  } else if (oldTrigger === 'webhook') {
+    secret = null;
+  }
+  const { rows: urows } = await pool.query(
+    `UPDATE workflows
+     SET name = $2,
+         definition = $3,
+         webhook_secret = $4,
+         next_run_at = CASE WHEN $5 THEN NULL ELSE next_run_at END,
+         updated_at = now()
+     WHERE id = $1
+     RETURNING id, name, definition, next_run_at`,
+    [
+      req.params.id,
+      hasName ? name : wf.name,
+      JSON.stringify(newDefinition),
+      secret,
+      hasDefinition,
+    ],
+  );
+  const updated = urows[0] as Record<string, unknown>;
+  res.json(
+    secretIsNew
+      ? { ...updated, webhook_secret: secret }
+      : updated,
+  );
+});
+
 app.post('/workflows/:id/run', async (req, res) => {
   const { rows } = await pool.query('SELECT id, name FROM workflows WHERE id = $1', [
     req.params.id,

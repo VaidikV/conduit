@@ -93,6 +93,7 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `GET /health` | API and database status |
 | `GET /workflows` | List workflows |
 | `POST /workflows` | Create a workflow (definition is validated) |
+| `PATCH /workflows/:id` | Update name, definition, or webhook secret (definition is validated; a stored secret is never returned, only a newly set one) |
 | `POST /workflows/:id/run` | Start a run, returns `runId` |
 | `POST /workflows/:id/trigger` | Start a webhook-triggered run (bearer secret or HMAC signature, deduped by event id) |
 | `GET /workflows/:id/runs` | Recent runs for a workflow |
