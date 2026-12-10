@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,8 +25,42 @@ function secretsEqual(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
+// The webhook trigger verifies HMAC signatures over the exact request
+// bytes, so the JSON parser keeps the raw buffer on the request.
+interface RawBodyRequest extends express.Request {
+  rawBody?: Buffer;
+}
+
+/**
+ * Verify a GitHub-style HMAC signature on a webhook delivery:
+ * `X-Webhook-Signature-256: sha256=<hex>`, HMAC-SHA256 of the raw request
+ * body keyed by the workflow's webhook secret. The signature proves the
+ * sender holds the secret without sending it, and binds the signature to
+ * the exact bytes delivered, so a tampered body fails. Malformed headers
+ * and non-JSON bodies (no raw bytes captured) fail closed.
+ */
+function verifyWebhookSignature(
+  rawBody: Buffer | undefined,
+  secret: string | null,
+  signature: string | undefined,
+): boolean {
+  if (signature === undefined || secret === null || rawBody === undefined) {
+    return false;
+  }
+  if (!signature.startsWith('sha256=')) return false;
+  const provided = Buffer.from(signature.slice('sha256='.length), 'hex');
+  const expected = createHmac('sha256', secret).update(rawBody).digest();
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
+}
+
 const app = express();
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      (req as RawBodyRequest).rawBody = buf;
+    },
+  }),
+);
 
 // Control plane: the single-page UI lives in public/ at the repo root and is
 // served by the API itself, so one process is the whole product. No build step.
@@ -117,11 +151,14 @@ app.post('/workflows/:id/run', async (req, res) => {
   res.status(202).json({ runId, jobId, workflowId: req.params.id });
 });
 
-// Webhook trigger: the outside world starts a run. Authenticates with the
-// workflow's shared secret (X-Webhook-Secret header, or a Bearer token),
-// and deduplicates retried deliveries by event id (X-Event-Id header, or
-// Idempotency-Key). A repeat returns the original run instead of starting
-// a second one. The request body becomes the run's input.
+// Webhook trigger: the outside world starts a run. Authenticates either
+// with the workflow's shared secret (X-Webhook-Secret header, or a Bearer
+// token) or with an HMAC signature over the raw body
+// (X-Webhook-Signature-256: sha256=<hex>), which proves the sender holds
+// the secret without sending it and fails on a tampered body. Deliveries
+// are deduplicated by event id (X-Event-Id header, or Idempotency-Key).
+// A repeat returns the original run instead of starting a second one.
+// The request body becomes the run's input.
 app.post('/workflows/:id/trigger', async (req, res) => {
   const { rows } = await pool.query(
     'SELECT id, name, definition, webhook_secret FROM workflows WHERE id = $1',
@@ -141,12 +178,17 @@ app.post('/workflows/:id/trigger', async (req, res) => {
     req.header('x-webhook-secret') ??
     req.header('authorization')?.replace(/^Bearer /i, '');
   const storedSecret = wf.webhook_secret as string | null;
-  if (
-    headerSecret === undefined ||
-    storedSecret === null ||
-    !secretsEqual(headerSecret, storedSecret)
-  ) {
-    res.status(401).json({ error: 'invalid webhook secret' });
+  const bearerOk =
+    headerSecret !== undefined &&
+    storedSecret !== null &&
+    secretsEqual(headerSecret, storedSecret);
+  const signatureOk = verifyWebhookSignature(
+    (req as RawBodyRequest).rawBody,
+    storedSecret,
+    req.header('x-webhook-signature-256'),
+  );
+  if (!bearerOk && !signatureOk) {
+    res.status(401).json({ error: 'invalid webhook secret or signature' });
     return;
   }
   const eventId =

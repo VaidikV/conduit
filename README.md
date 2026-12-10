@@ -11,7 +11,7 @@ A self-hosted workflow automation engine, built from scratch to learn systems en
 - **Branching.** A step can carry an `if` condition that reads an earlier step's output (`bodyJson.ok`, a status code, a score). A false condition records the step as `skipped`, never as a failure.
 - **Waits.** A `wait` step pauses the run for a number of seconds without holding a worker: the job is requeued with a future `run_at` and picked up when due.
 - **Parallel steps.** A `parallel` step fans out into branches that run as child jobs on any worker, then joins when all finish, or fails fast on the first branch failure. Parallelism scales with the worker pool: one worker runs branches in turn, more workers run them at the same time.
-- **Webhook triggers.** A workflow with a `webhook` trigger starts from `POST /workflows/:id/trigger`, authenticated by a per-workflow secret shown once at creation, and deduplicated by event id so a retried delivery starts exactly one run.
+- **Webhook triggers.** A workflow with a `webhook` trigger starts from `POST /workflows/:id/trigger`, authenticated by a per-workflow secret shown once at creation (bearer header, or an HMAC-SHA256 signature over the raw body in `X-Webhook-Signature-256`), and deduplicated by event id so a retried delivery starts exactly one run.
 - **Timeouts and deadlines.** A step can set `config.timeoutSeconds`, a total wall-time budget for the step across all attempts, and a workflow can set `deadlineSeconds`, an overall run deadline from when execution starts. Expired work fails as a timeout, never as a generic error, and the reaper enforces run deadlines for stuck jobs.
 - **Secrets.** Named secrets are stored encrypted with envelope encryption (a per-secret key wrapped by a master key from `CONDUIT_SECRETS_KEY`), interpolated as `{{ secrets.NAME }}` at execution time only, and redacted from step outputs, errors, and API responses. Manage them from the UI or `POST /workflows/:id/secrets`.
 - **Concurrency limits.** A workflow can set `maxConcurrentRuns` (1 to 100) to cap how many of its runs execute at once. The cap is checked when a worker claims a job, by counting the workflow's runs that are actually executing; a run over the cap stays queued, nothing is dropped, and a finished run rings the bell so the next queued run starts at once.
@@ -94,7 +94,7 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `GET /workflows` | List workflows |
 | `POST /workflows` | Create a workflow (definition is validated) |
 | `POST /workflows/:id/run` | Start a run, returns `runId` |
-| `POST /workflows/:id/trigger` | Start a webhook-triggered run (secret header, deduped by event id) |
+| `POST /workflows/:id/trigger` | Start a webhook-triggered run (bearer secret or HMAC signature, deduped by event id) |
 | `GET /workflows/:id/runs` | Recent runs for a workflow |
 | `GET /runs/:id` | Run plus its step executions |
 | `GET /jobs?status=dead` | Dead-letter queue |
