@@ -249,7 +249,9 @@ export type ReplayResult =
  * skipped) instead of restarting from zero.
  *
  * Only one replay wins: the UPDATE requires status='dead', so two racing
- * replays cannot double-queue the job.
+ * replays cannot double-queue the job. The replay also clears alerted_at,
+ * so if the job dies again the operator is alerted again: a replayed death
+ * is a new death.
  */
 export async function replayDeadJob(jobId: string): Promise<ReplayResult> {
   const client = await pool.connect();
@@ -262,6 +264,7 @@ export async function replayDeadJob(jobId: string): Promise<ReplayResult> {
            claimed_by = NULL,
            claimed_at = NULL,
            lease_expires_at = NULL,
+           alerted_at = NULL,
            run_at = now(),
            replay_count = replay_count + 1,
            updated_at = now()
@@ -434,8 +437,9 @@ export async function reapExpiredJobs(): Promise<ReapResult> {
         await client.query(`SELECT pg_notify('jobs', $1)`, [qn]);
       }
       // Alerting hook: anyone who wants to know when work dies (a Slack
-      // bot, a pager) LISTENs on 'dead_letters'. Wiring it to a real
-      // channel is operator configuration, not core behavior.
+      // bot, a pager) LISTENs on 'dead_letters'. The worker's dead-letter
+      // alerts module (phase 4, item 3) subscribes and POSTs each retired
+      // job to CONDUIT_DEAD_LETTER_WEBHOOK_URL when it is configured.
       for (const d of dd) {
         await client.query(`SELECT pg_notify('dead_letters', $1)`, [d.id as string]);
       }

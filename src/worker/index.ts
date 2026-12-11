@@ -13,6 +13,7 @@ import {
   renewLease,
 } from '../lib/queue.js';
 import { executeBranch, executeRun, type RunOutcome } from '../lib/executor.js';
+import { startDeadLetterAlerts } from '../lib/deadLetterAlerts.js';
 
 const workerId = `worker-${randomUUID().slice(0, 8)}`;
 let draining = false;
@@ -120,6 +121,9 @@ async function main(): Promise<void> {
   await listenForJobs('default', () => {
     void drain();
   });
+  // Dead-letter alerts (phase 4, item 3): POST each retired job to the
+  // operator's webhook, or stay silent when no URL is configured.
+  await startDeadLetterAlerts(workerId);
   // The polling fallback (phase 2, decision 7): every POLL_INTERVAL_MS each
   // worker drains the queue directly, so a missed pg_notify bell (dropped
   // LISTEN connection, or any other lost wakeup) delays pickup by at most

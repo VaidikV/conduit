@@ -19,7 +19,7 @@ A self-hosted workflow automation engine, built from scratch to learn systems en
 - **Durable execution.** Every step is recorded in a ledger. A worker can die mid-run and the next worker resumes where it stopped instead of starting over.
 - **Retries that respect the server.** Network errors, timeouts, 408, 429, and 5xx retry with exponential backoff and jitter. `Retry-After` on 429 is honored. Other 4xx fail fast.
 - **Idempotency keys.** Every HTTP step sends a deterministic `Idempotency-Key` so a retried request is not applied twice by a receiver that honors it.
-- **Crash recovery.** Workers hold 30 second leases with heartbeats. An expired-job reaper returns orphaned jobs to the queue, and a dead-letter queue (`GET /jobs?status=dead`) with replay gives failed jobs a second chance.
+- **Crash recovery.** Workers hold 30 second leases with heartbeats. An expired-job reaper returns orphaned jobs to the queue, and a dead-letter queue (`GET /jobs?status=dead`) with replay gives failed jobs a second chance. Set `CONDUIT_DEAD_LETTER_WEBHOOK_URL` and each dead job is also POSTed to your webhook, signed when `CONDUIT_DEAD_LETTER_WEBHOOK_SECRET` is set.
 - **No double runs.** The scheduler claims each cron tick atomically, so two schedulers never fire the same tick twice, and missed ticks do not backfill.
 - **A control plane.** The API serves a single-page UI: list workflows, create one, run it, watch steps live, and replay dead jobs.
 
