@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import pool from './db.js';
+import { payloadRunId } from './queue.js';
 
 /**
  * Dead-letter alerting hook (phase 4, item 3).
@@ -96,8 +97,9 @@ async function buildAlert(job: {
   replay_count: number;
   updated_at: Date | string;
 }): Promise<DeadLetterAlert> {
-  const runId =
-    typeof job.payload?.runId === 'string' ? (job.payload.runId as string) : null;
+  // A malformed runId is no run: alerting must not throw a cast error and
+  // retry this job forever at the head of the sweep.
+  const runId = payloadRunId(job.payload);
   let workflowId: string | null = null;
   let workflowName: string | null = null;
   if (runId) {
@@ -202,7 +204,11 @@ export async function startDeadLetterAlerts(workerId: string): Promise<void> {
   const client = await pool.connect();
   client.on('notification', (msg) => {
     if (msg.channel === 'dead_letters' && typeof msg.payload === 'string') {
-      void alertDeadJob(msg.payload);
+      // Log, never crash the worker on an unhandled rejection; the sweep
+      // retries any alert this bell missed.
+      alertDeadJob(msg.payload).catch((err) =>
+        console.error('[alerts] dead-letter alert failed', err),
+      );
     }
   });
   client.on('error', (err) => {

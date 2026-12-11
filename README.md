@@ -100,6 +100,7 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `GET /runs/:id` | Run plus its step executions |
 | `GET /jobs?status=dead` | Dead-letter queue |
 | `POST /jobs/:id/replay` | Replay a dead job with fresh budgets |
+| `POST /jobs/replay?status=dead` | Replay dead jobs in one bounded batch, oldest first (`limit` 1 to 500, default 100; response reports how many remain) |
 | `GET /metrics` | Per-workflow runs, failure rate, average and p95 duration (`?workflowId=` narrows to one) |
 | `POST /workflows/:id/secrets` | Create or replace a named secret (the value is never returned) |
 | `GET /workflows/:id/secrets` | List a workflow's secret names |

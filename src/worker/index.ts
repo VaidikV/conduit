@@ -9,6 +9,7 @@ import {
   finishJob,
   listenForJobs,
   markRunning,
+  payloadRunId,
   reapExpiredJobs,
   renewLease,
 } from '../lib/queue.js';
@@ -23,21 +24,21 @@ async function execute(
   payload: Record<string, unknown>,
 ): Promise<RunOutcome | undefined> {
   if (kind === 'workflow_run') {
-    const runId = payload.runId;
-    if (typeof runId !== 'string') {
-      throw new Error('workflow_run job is missing payload.runId');
+    const runId = payloadRunId(payload);
+    if (runId === null) {
+      throw new Error('workflow_run job has a missing or malformed payload.runId');
     }
     console.log(`[${workerId}] executing run ${runId}`);
     return executeRun(runId);
   }
   if (kind === 'branch_run') {
-    const runId = payload.runId;
+    const runId = payloadRunId(payload);
     const stepIndex = payload.stepIndex;
     const stepId = payload.stepId;
     const branchIndex = payload.branchIndex;
     const steps = payload.steps;
     if (
-      typeof runId !== 'string' ||
+      runId === null ||
       typeof stepIndex !== 'number' ||
       typeof stepId !== 'string' ||
       typeof branchIndex !== 'number' ||
@@ -119,7 +120,9 @@ async function drain(): Promise<void> {
 async function main(): Promise<void> {
   console.log(`[${workerId}] starting, listening for jobs`);
   await listenForJobs('default', () => {
-    void drain();
+    // A failed drain (DB blip, poison job) must log, not crash the worker
+    // as an unhandled rejection. The 30s poll retries the queue.
+    drain().catch((err) => console.error(`[${workerId}] drain failed`, err));
   });
   // Dead-letter alerts (phase 4, item 3): POST each retired job to the
   // operator's webhook, or stay silent when no URL is configured.

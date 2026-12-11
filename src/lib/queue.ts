@@ -108,8 +108,8 @@ export async function claimJob(workerId: string, queue = 'default'): Promise<Job
       }
       const job = rows[0] as { id: string; kind: string; payload: Record<string, unknown> };
       if (job.kind === 'workflow_run') {
-        const runId = job.payload?.runId;
-        if (typeof runId === 'string') {
+        const runId = payloadRunId(job.payload);
+        if (runId !== null) {
           const { rows: rrows } = await client.query(
             `SELECT r.workflow_id, w.definition->>'maxConcurrentRuns' AS max_concurrent
              FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
@@ -141,7 +141,10 @@ export async function claimJob(workerId: string, queue = 'default'): Promise<Job
                  AND r2.id <> $2
                  AND EXISTS (
                    SELECT 1 FROM jobs j
-                   WHERE (j.payload->>'runId')::uuid = r2.id
+                   WHERE CASE
+                           WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                           THEN (j.payload->>'runId')::uuid
+                         END = r2.id
                      AND j.status IN ('claimed', 'running')
                  )`,
               [rrows[0].workflow_id as string, runId],
@@ -160,7 +163,7 @@ export async function claimJob(workerId: string, queue = 'default'): Promise<Job
              claimed_by = $1,
              claimed_at = now(),
              lease_expires_at = now() + make_interval(secs => $2),
-             attempts = attempts + 1,
+             attempts = CASE WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END,
              updated_at = now()
          WHERE id = $3
          RETURNING *`,
@@ -237,6 +240,21 @@ export type ReplayResult =
   | { ok: true; jobId: string; queue: string }
   | { ok: false; reason: 'not_found' | 'not_dead' };
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The run id a job payload points at, or null when it carries none. A
+ * malformed runId (not a UUID) is treated as no run everywhere a payload
+ * is read (claim, reaper, replay, alerts): one poison payload must not
+ * throw a Postgres cast error that crashes a worker, rolls back a reap
+ * sweep, or blocks a whole batch replay.
+ */
+export function payloadRunId(payload: unknown): string | null {
+  const runId = (payload as Record<string, unknown> | null)?.runId;
+  return typeof runId === 'string' && UUID_RE.test(runId) ? runId : null;
+}
+
 /**
  * Dead-letter replay (phase 2, decision 5).
  *
@@ -266,7 +284,7 @@ export async function replayDeadJob(jobId: string): Promise<ReplayResult> {
            lease_expires_at = NULL,
            alerted_at = NULL,
            run_at = now(),
-           replay_count = replay_count + 1,
+           replay_count = CASE WHEN replay_count < 2147483647 THEN replay_count + 1 ELSE replay_count END,
            updated_at = now()
        WHERE id = $1 AND status = 'dead'
        RETURNING id, queue, payload`,
@@ -280,8 +298,8 @@ export async function replayDeadJob(jobId: string): Promise<ReplayResult> {
       return { ok: false, reason: exists.length === 0 ? 'not_found' : 'not_dead' };
     }
     const job = rows[0];
-    const runId = (job.payload as Record<string, unknown> | null)?.runId;
-    if (typeof runId === 'string') {
+    const runId = payloadRunId(job.payload);
+    if (runId !== null) {
       await client.query(
         `UPDATE workflow_runs SET status = 'running', finished_at = NULL
          WHERE id = $1 AND status = 'failed'`,
@@ -293,9 +311,112 @@ export async function replayDeadJob(jobId: string): Promise<ReplayResult> {
         [runId],
       );
     }
-    await client.query('COMMIT');
+    // Notify inside the transaction: Postgres delivers it on commit, so
+    // the bell can neither fire for a rolled-back replay nor be lost to a
+    // connection drop between commit and notify.
     await client.query(`SELECT pg_notify('jobs', $1)`, [job.queue as string]);
+    await client.query('COMMIT');
     return { ok: true, jobId: job.id as string, queue: job.queue as string };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export interface BatchReplayResult {
+  jobIds: string[];
+  remaining: number;
+}
+
+/**
+ * Batch dead-letter replay (phase 4, item 4).
+ *
+ * The single-job replay above is the right tool for one poison job. It is
+ * the wrong tool after an outage, when a fixed downstream leaves a pile of
+ * dead jobs and the operator would otherwise click Replay once per job.
+ * This replays up to `limit` dead jobs, oldest first, in one transaction,
+ * with exactly the single replay's semantics per job: fresh job and step
+ * budgets, replay_count bumped, alerted_at cleared, runs flipped back to
+ * running, succeeded step receipts kept so execution resumes.
+ *
+ * The batch is bounded on purpose: replaying an unbounded pile at once
+ * would stampede the downstream that just recovered. The caller gets the
+ * replayed ids and how many dead jobs remain, so draining a big pile is a
+ * loop the operator controls, one bounded batch at a time.
+ *
+ * Concurrency: the pick is `FOR UPDATE SKIP LOCKED`, so two batch replays
+ * (or a batch racing a single replay) partition the pile instead of
+ * double-queueing a job or blocking on each other. A job another replay
+ * holds is simply left for the next batch, and shows up in `remaining`.
+ */
+export async function replayDeadJobs(limit: number): Promise<BatchReplayResult> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: picked } = await client.query(
+      `SELECT id FROM jobs
+       WHERE status = 'dead'
+       ORDER BY updated_at ASC, id ASC
+       LIMIT $1
+       FOR UPDATE SKIP LOCKED`,
+      [limit],
+    );
+    const pickedIds = picked.map((r) => r.id as string);
+    const { rows } =
+      pickedIds.length === 0
+        ? { rows: [] as Record<string, unknown>[] }
+        : await client.query(
+            `UPDATE jobs
+             SET status = 'queued',
+                 attempts = 0,
+                 claimed_by = NULL,
+                 claimed_at = NULL,
+                 lease_expires_at = NULL,
+                 alerted_at = NULL,
+                 run_at = now(),
+                 replay_count = CASE WHEN replay_count < 2147483647 THEN replay_count + 1 ELSE replay_count END,
+                 updated_at = now()
+             WHERE id = ANY($1::uuid[])
+             RETURNING id, queue, payload`,
+            [pickedIds],
+          );
+    const runIds = [
+      ...new Set(
+        rows
+          .map((r) => payloadRunId(r.payload))
+          .filter((id): id is string => id !== null),
+      ),
+    ];
+    if (runIds.length > 0) {
+      await client.query(
+        `UPDATE workflow_runs SET status = 'running', finished_at = NULL
+         WHERE id = ANY($1::uuid[]) AND status = 'failed'`,
+        [runIds],
+      );
+      await client.query(
+        `UPDATE step_executions SET attempt = 0
+         WHERE run_id = ANY($1::uuid[]) AND status <> 'succeeded'`,
+        [runIds],
+      );
+    }
+    const { rows: rem } = await client.query(
+      `SELECT COUNT(*) AS n FROM jobs WHERE status = 'dead'`,
+    );
+    // Notify inside the transaction, delivered on commit (see single replay).
+    const queues = [...new Set(rows.map((r) => r.queue as string))];
+    for (const qn of queues) {
+      await client.query(`SELECT pg_notify('jobs', $1)`, [qn]);
+    }
+    await client.query('COMMIT');
+    return {
+      jobIds: pickedIds,
+      remaining: parseInt(rem[0].n as string, 10),
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
   } finally {
     client.release();
   }
@@ -374,7 +495,10 @@ export async function reapExpiredJobs(): Promise<ReapResult> {
          WHERE j.status IN ('claimed', 'running')
            AND EXISTS (
              SELECT 1 FROM workflow_runs r
-             WHERE r.id = (j.payload->>'runId')::uuid
+             WHERE r.id = CASE
+                     WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                     THEN (j.payload->>'runId')::uuid
+                   END
                AND r.deadline_at IS NOT NULL
                AND r.deadline_at < now()
                AND r.status = 'running'
@@ -382,8 +506,8 @@ export async function reapExpiredJobs(): Promise<ReapResult> {
          RETURNING j.id, j.payload`,
       );
       for (const j of to) {
-        const runId = (j.payload as Record<string, unknown> | null)?.runId;
-        if (typeof runId === 'string') {
+        const runId = payloadRunId(j.payload);
+        if (runId !== null) {
           await client.query(
             `UPDATE workflow_runs SET status = 'failed', finished_at = now()
              WHERE id = $1 AND status = 'running'`,
@@ -422,8 +546,8 @@ export async function reapExpiredJobs(): Promise<ReapResult> {
          RETURNING id, queue, payload`,
       );
       for (const j of dd) {
-        const runId = (j.payload as Record<string, unknown> | null)?.runId;
-        if (typeof runId === 'string') {
+        const runId = payloadRunId(j.payload);
+        if (runId !== null) {
           await client.query(
             `UPDATE workflow_runs SET status = 'failed', finished_at = now()
              WHERE id = $1 AND status = 'running'`,
@@ -431,7 +555,6 @@ export async function reapExpiredJobs(): Promise<ReapResult> {
           );
         }
       }
-      await client.query('COMMIT');
       const queues = [...new Set(rq.map((r) => r.queue as string))];
       for (const qn of queues) {
         await client.query(`SELECT pg_notify('jobs', $1)`, [qn]);
@@ -443,12 +566,17 @@ export async function reapExpiredJobs(): Promise<ReapResult> {
       for (const d of dd) {
         await client.query(`SELECT pg_notify('dead_letters', $1)`, [d.id as string]);
       }
+      // Bells rung inside the transaction are delivered on commit.
+      await client.query('COMMIT');
       return {
         requeued: rq.map((r) => r.id as string),
         dead: dd.map((d) => d.id as string),
         queuesNotified: queues,
         timedOut: to.map((t) => t.id as string),
       };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
     } finally {
       await client.query(`SELECT pg_advisory_unlock($1)`, [REAPER_ADVISORY_LOCK]);
     }

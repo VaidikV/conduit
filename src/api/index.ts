@@ -4,7 +4,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pool from '../lib/db.js';
-import { replayDeadJob } from '../lib/queue.js';
+import { replayDeadJob, replayDeadJobs } from '../lib/queue.js';
 import {
   scheduleRun,
   triggerWorkflow,
@@ -72,27 +72,55 @@ const publicDir = path.join(
 );
 app.use(express.static(publicDir));
 
+// Every :id in this API is a UUID primary key. A malformed id can never
+// match a row, so answer 404 here instead of letting Postgres throw a
+// cast error inside an async handler, which Express 4 does not catch and
+// which used to take the whole API process down on a single bad URL.
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+app.param('id', (_req, res, next, id) => {
+  if (!UUID_RE.test(id)) {
+    res.status(404).json({ error: 'not found' });
+    return;
+  }
+  next();
+});
+
+// Express 4 does not catch rejected promises from async handlers: one
+// transient DB error would take the whole API process down. Every route
+// handler goes through handle(), which forwards rejections to the error
+// middleware at the bottom of this file.
+type AsyncHandler = (
+  req: express.Request,
+  res: express.Response,
+) => Promise<void>;
+function handle(fn: AsyncHandler): express.RequestHandler {
+  return (req, res, next) => {
+    fn(req, res).catch(next);
+  };
+}
+
 const JOB_STATUSES = ['queued', 'claimed', 'running', 'succeeded', 'failed', 'dead'];
 const JOB_COLUMNS =
   'id, queue, kind, status, attempts, max_attempts, replay_count, payload, claimed_by, created_at, updated_at';
 
-app.get('/health', async (_req, res) => {
+app.get('/health', handle(async (_req, res) => {
   try {
     await pool.query('SELECT 1');
     res.json({ ok: true, db: 'up' });
   } catch {
     res.status(503).json({ ok: false, db: 'down' });
   }
-});
+}));
 
-app.get('/workflows', async (_req, res) => {
+app.get('/workflows', handle(async (_req, res) => {
   const { rows } = await pool.query(
     'SELECT id, name, definition, next_run_at FROM workflows ORDER BY name',
   );
   res.json(rows);
-});
+}));
 
-app.post('/workflows', async (req, res) => {
+app.post('/workflows', handle(async (req, res) => {
   const { name, definition, webhookSecret } = req.body ?? {};
   if (typeof name !== 'string' || name.length === 0) {
     res.status(400).json({ error: 'name is required' });
@@ -132,7 +160,7 @@ app.post('/workflows', async (req, res) => {
       ? { id: wf.id, name: wf.name, definition: wf.definition, webhook_secret: secret }
       : { id: wf.id, name: wf.name, definition: wf.definition },
   );
-});
+}));
 
 // Workflow update (phase 4, item 2): a workflow can be changed after
 // creation without recreating it and losing its id and history. Any of
@@ -148,7 +176,7 @@ app.post('/workflows', async (req, res) => {
 // trigger clears the stored secret; changing to one keeps the existing
 // secret, or generates one (returned once, like creation) when there is
 // none. A stored secret is never returned, only a newly set one.
-app.patch('/workflows/:id', async (req, res) => {
+app.patch('/workflows/:id', handle(async (req, res) => {
   const { name, definition, webhookSecret } = req.body ?? {};
   const hasName = name !== undefined;
   const hasDefinition = definition !== undefined;
@@ -232,9 +260,9 @@ app.patch('/workflows/:id', async (req, res) => {
       ? { ...updated, webhook_secret: secret }
       : updated,
   );
-});
+}));
 
-app.post('/workflows/:id/run', async (req, res) => {
+app.post('/workflows/:id/run', handle(async (req, res) => {
   const { rows } = await pool.query('SELECT id, name FROM workflows WHERE id = $1', [
     req.params.id,
   ]);
@@ -249,7 +277,7 @@ app.post('/workflows/:id/run', async (req, res) => {
     input: req.body ?? {},
   });
   res.status(202).json({ runId, jobId, workflowId: req.params.id });
-});
+}));
 
 // Webhook trigger: the outside world starts a run. Authenticates either
 // with the workflow's shared secret (X-Webhook-Secret header, or a Bearer
@@ -259,7 +287,7 @@ app.post('/workflows/:id/run', async (req, res) => {
 // are deduplicated by event id (X-Event-Id header, or Idempotency-Key).
 // A repeat returns the original run instead of starting a second one.
 // The request body becomes the run's input.
-app.post('/workflows/:id/trigger', async (req, res) => {
+app.post('/workflows/:id/trigger', handle(async (req, res) => {
   const { rows } = await pool.query(
     'SELECT id, name, definition, webhook_secret FROM workflows WHERE id = $1',
     [req.params.id],
@@ -309,14 +337,14 @@ app.post('/workflows/:id/trigger', async (req, res) => {
     workflowId: req.params.id,
     deduped: result.deduped,
   });
-});
+}));
 
 // Secrets (phase 3, decision 7): named values encrypted at rest with
 // envelope encryption, interpolated as {{ secrets.NAME }} at execution time
 // only. The value is accepted here and never returned by any endpoint: list
 // responses carry names and timestamps only, and the workflow responses
 // never include secrets at all.
-app.post('/workflows/:id/secrets', async (req, res) => {
+app.post('/workflows/:id/secrets', handle(async (req, res) => {
   const { rows } = await pool.query('SELECT id FROM workflows WHERE id = $1', [
     req.params.id,
   ]);
@@ -355,9 +383,9 @@ app.post('/workflows/:id/secrets', async (req, res) => {
     [req.params.id, name, encrypted.iv, encrypted.ciphertext, encrypted.wrappedDek, encrypted.wrappedDekIv],
   );
   res.status(201).json(srows[0]);
-});
+}));
 
-app.get('/workflows/:id/secrets', async (req, res) => {
+app.get('/workflows/:id/secrets', handle(async (req, res) => {
   const { rows } = await pool.query('SELECT id FROM workflows WHERE id = $1', [
     req.params.id,
   ]);
@@ -371,9 +399,9 @@ app.get('/workflows/:id/secrets', async (req, res) => {
     [req.params.id],
   );
   res.json(srows);
-});
+}));
 
-app.delete('/workflows/:id/secrets/:name', async (req, res) => {
+app.delete('/workflows/:id/secrets/:name', handle(async (req, res) => {
   const { rowCount } = await pool.query(
     `DELETE FROM secrets WHERE workflow_id = $1 AND name = $2`,
     [req.params.id, req.params.name],
@@ -383,16 +411,22 @@ app.delete('/workflows/:id/secrets/:name', async (req, res) => {
     return;
   }
   res.json({ deleted: req.params.name });
-});
+}));
 
 // Observability (phase 3, decision 9): per-workflow counts, durations, and
 // failure rates, aggregated from the run_events table. A workflow with no
 // runs appears with zeros. Optional ?workflowId= narrows to one workflow.
-app.get('/metrics', async (req, res) => {
+app.get('/metrics', handle(async (req, res) => {
+  if (
+    req.query.workflowId !== undefined &&
+    (typeof req.query.workflowId !== 'string' ||
+      !UUID_RE.test(req.query.workflowId))
+  ) {
+    res.status(400).json({ error: 'workflowId must be a UUID' });
+    return;
+  }
   const workflowId =
-    typeof req.query.workflowId === 'string' && req.query.workflowId.length > 0
-      ? req.query.workflowId
-      : null;
+    typeof req.query.workflowId === 'string' ? req.query.workflowId : null;
   const where = workflowId ? 'WHERE w.id = $1' : '';
   const params = workflowId ? [workflowId] : [];
   const { rows } = await pool.query(
@@ -462,18 +496,18 @@ app.get('/metrics', async (req, res) => {
       p95DurationMs: drows[0].p95_ms === null ? null : Number(drows[0].p95_ms),
     },
   });
-});
+}));
 
-app.get('/workflows/:id/runs', async (req, res) => {
+app.get('/workflows/:id/runs', handle(async (req, res) => {
   const { rows } = await pool.query(
     `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at
      FROM workflow_runs WHERE workflow_id = $1 ORDER BY started_at DESC LIMIT 20`,
     [req.params.id],
   );
   res.json(rows);
-});
+}));
 
-app.get('/runs/:id', async (req, res) => {
+app.get('/runs/:id', handle(async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM workflow_runs WHERE id = $1', [
     req.params.id,
   ]);
@@ -488,9 +522,9 @@ app.get('/runs/:id', async (req, res) => {
     [req.params.id],
   );
   res.json({ ...rows[0], steps: steps.rows });
-});
+}));
 
-app.get('/jobs/:id', async (req, res) => {
+app.get('/jobs/:id', handle(async (req, res) => {
   const { rows } = await pool.query(
     'SELECT id, kind, status, attempts, claimed_by, created_at, updated_at FROM jobs WHERE id = $1',
     [req.params.id],
@@ -500,11 +534,29 @@ app.get('/jobs/:id', async (req, res) => {
     return;
   }
   res.json(rows[0]);
-});
+}));
 
 // Dead-letter visibility: list jobs, optionally filtered by status.
-// GET /jobs?status=dead is the dead-letter queue.
-app.get('/jobs', async (req, res) => {
+// GET /jobs?status=dead is the dead-letter queue. Each row also carries
+// last_error, the newest step error recorded for its run, so the operator
+// sees why a job died before deciding to replay it. A payload whose runId
+// is not a UUID simply has no last_error.
+const JOB_LIST_SELECT = `
+  SELECT j.id, j.queue, j.kind, j.status, j.attempts, j.max_attempts,
+         j.replay_count, j.payload, j.claimed_by, j.created_at, j.updated_at,
+         le.error AS last_error
+  FROM jobs j
+  LEFT JOIN LATERAL (
+    SELECT se.error FROM step_executions se
+    WHERE se.run_id = CASE
+            WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN (j.payload->>'runId')::uuid
+          END
+      AND se.error IS NOT NULL
+    ORDER BY se.finished_at DESC NULLS LAST, se.step_index DESC
+    LIMIT 1
+  ) le ON true`;
+app.get('/jobs', handle(async (req, res) => {
   const status = req.query.status;
   if (
     status !== undefined &&
@@ -515,19 +567,65 @@ app.get('/jobs', async (req, res) => {
   }
   const { rows } =
     status === undefined
-      ? await pool.query(
-          `SELECT ${JOB_COLUMNS} FROM jobs ORDER BY updated_at DESC LIMIT 100`,
-        )
+      ? await pool.query(`${JOB_LIST_SELECT} ORDER BY j.updated_at DESC LIMIT 100`)
       : await pool.query(
-          `SELECT ${JOB_COLUMNS} FROM jobs WHERE status = $1 ORDER BY updated_at DESC LIMIT 100`,
+          `${JOB_LIST_SELECT} WHERE j.status = $1 ORDER BY j.updated_at DESC LIMIT 100`,
           [status],
         );
   res.json(rows);
-});
+}));
+
+// Batch dead-letter replay (phase 4, item 4): after an outage, replay a
+// bounded pile of dead jobs in one call instead of one click per job.
+// Oldest first, `limit` defaults to 100 and caps at 500 so a replay cannot
+// stampede the downstream that just recovered. The response says how many
+// were replayed and how many dead jobs remain, so draining a bigger pile
+// is a loop the operator controls. An empty pile is a 200 with zero
+// replayed, not an error: the desired state already holds.
+app.post('/jobs/replay', handle(async (req, res) => {
+  // Strict on purpose: an ignored parameter here means replaying more
+  // jobs than the operator asked for. Only status and limit exist, and
+  // they live in the query string, not the body.
+  const unknown = Object.keys(req.query).filter(
+    (k) => k !== 'status' && k !== 'limit',
+  );
+  if (unknown.length > 0) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown[0]}` });
+    return;
+  }
+  if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+    res.status(400).json({ error: 'batch replay takes no body; use status and limit query parameters' });
+    return;
+  }
+  if (req.query.status !== 'dead') {
+    res.status(400).json({ error: 'status query parameter must be dead' });
+    return;
+  }
+  let limit = 100;
+  if (req.query.limit !== undefined) {
+    const raw = req.query.limit;
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+      res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
+      return;
+    }
+    limit = parseInt(raw, 10);
+    if (limit < 1 || limit > 500) {
+      res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
+      return;
+    }
+  }
+  const result = await replayDeadJobs(limit);
+  res.json({
+    replayed: result.jobIds.length,
+    jobIds: result.jobIds,
+    remaining: result.remaining,
+    limit,
+  });
+}));
 
 // Dead-letter replay: a human fixed the cause, give the job fresh budgets.
 // The run resumes from its step ledger instead of restarting.
-app.post('/jobs/:id/replay', async (req, res) => {
+app.post('/jobs/:id/replay', handle(async (req, res) => {
   const result = await replayDeadJob(req.params.id);
   if (!result.ok) {
     if (result.reason === 'not_found') {
@@ -542,7 +640,23 @@ app.post('/jobs/:id/replay', async (req, res) => {
     [req.params.id],
   );
   res.json(rows[0]);
-});
+}));
+
+// Last-resort error handler: a failed request is a 500 with a JSON error,
+// never a dead process. Body-parser errors keep their 400.
+app.use(
+  (
+    err: Error & { status?: number },
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction,
+  ) => {
+    console.error('[api] request failed', err);
+    if (res.headersSent) return;
+    const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
+    res.status(status).json({ error: status === 500 ? 'internal error' : err.message });
+  },
+);
 
 const port = Number(process.env.PORT ?? process.env.API_PORT ?? 3000);
 app.listen(port, () => {

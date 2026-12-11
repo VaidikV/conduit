@@ -880,7 +880,7 @@ async function executeOneStep(
        ON CONFLICT (run_id, step_index) DO UPDATE
          SET step_id = EXCLUDED.step_id,
              status = 'running',
-             attempt = step_executions.attempt + 1,
+             attempt = CASE WHEN step_executions.attempt < 2147483647 THEN step_executions.attempt + 1 ELSE step_executions.attempt END,
              input = EXCLUDED.input,
              output = NULL,
              error = NULL,
@@ -1117,7 +1117,7 @@ async function runParallelStep(
          ON CONFLICT (run_id, step_index) DO UPDATE
            SET step_id = EXCLUDED.step_id,
                status = 'running',
-               attempt = step_executions.attempt + 1,
+               attempt = CASE WHEN step_executions.attempt < 2147483647 THEN step_executions.attempt + 1 ELSE step_executions.attempt END,
                input = EXCLUDED.input,
                output = NULL,
                error = NULL,
