@@ -5,7 +5,7 @@ const esc = (s) =>
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]));
 
-const state = { workflows: [], selectedWf: null, runs: [], selectedRun: null };
+const state = { workflows: [], selectedWf: null, runs: [], selectedRun: null, replayingAll: false };
 
 const EXAMPLE_DEF = {
   version: 1,
@@ -41,7 +41,10 @@ function pill(status) {
 
 function fmtTime(s) {
   if (!s) return '';
-  return new Date(s).toLocaleString();
+  return new Date(s).toLocaleString(undefined, {
+    year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: '2-digit',
+  });
 }
 
 async function refreshHealth() {
@@ -212,23 +215,58 @@ async function refreshRunDetail() {
 }
 
 async function refreshDead() {
+  // While a Replay all drain runs, the 5s tick must not rebuild the list
+  // with a fresh enabled button and let a second drain start.
+  if (state.replayingAll) return;
   const jobs = await api('/jobs?status=dead');
+  // A tick fetch already in flight when the drain started resolves here:
+  // do not rebuild the list mid-drain.
+  if (state.replayingAll) return;
   const el = $('deadList');
   if (jobs.length === 0) {
     el.innerHTML = '<p class="empty">No dead jobs.</p>';
     return;
   }
-  el.innerHTML = jobs
-    .map(
-      (j) => `<div class="row">
+  const countLabel =
+    jobs.length >= 100 ? '100+ dead jobs' : `${jobs.length} dead ${jobs.length === 1 ? 'job' : 'jobs'}`;
+  el.innerHTML =
+    `<div class="row" style="padding:0 8px 10px 0">
+       <div class="grow"><div class="sub">${countLabel}</div></div>
+       <button class="ghost" id="replayAllBtn">Replay all</button>
+     </div>` +
+    jobs
+      .map(
+        (j) => `<div class="row">
         <div class="grow">
           <div class="name mono">${esc(j.id.slice(0, 8))} &middot; ${esc(j.kind)}</div>
           <div class="sub">${esc(j.attempts)} attempts &middot; ${fmtTime(j.updated_at)}</div>
+          ${j.last_error ? `<div class="sub" title="${esc(j.last_error)}">${esc(j.last_error)}</div>` : ''}
         </div>
         <button class="ghost replayBtn" data-job="${esc(j.id)}">Replay</button>
       </div>`,
-    )
-    .join('');
+      )
+      .join('');
+  $('replayAllBtn').addEventListener('click', async (event) => {
+    const btn = event.currentTarget;
+    if (!confirm(`Replay ${countLabel}?`)) return;
+    btn.disabled = true;
+    state.replayingAll = true;
+    try {
+      // Drain in bounded batches of 100 until the pile is empty. Stop if
+      // a batch replays nothing (the rest are locked by another replay),
+      // so this can never spin.
+      for (let i = 0; i < 100; i++) {
+        const r = await api('/jobs/replay?status=dead', { method: 'POST', body: '{}' });
+        if (r.remaining === 0 || r.replayed === 0) break;
+      }
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      state.replayingAll = false;
+      btn.disabled = false;
+      await refreshDead().catch(() => {});
+    }
+  });
   el.querySelectorAll('.replayBtn').forEach((btn) => {
     btn.addEventListener('click', async () => {
       btn.disabled = true;
