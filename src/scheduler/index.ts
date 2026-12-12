@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { pathToFileURL } from 'node:url';
-import { CronExpressionParser } from 'cron-parser';
 import pool from '../lib/db.js';
+import { nextCronDate } from '../lib/cron.js';
 import { scheduleRun } from '../lib/executor.js';
 
 const TICK_MS = 10_000;
@@ -9,7 +9,7 @@ const TICK_MS = 10_000;
 interface CronWorkflow {
   id: string;
   name: string;
-  definition: { trigger?: { type?: string; cron?: string } };
+  definition: { trigger?: { type?: string; cron?: string; timezone?: string } };
   next_run_at: string | null;
 }
 
@@ -40,9 +40,17 @@ export async function tryScheduleTick(wf: CronWorkflow): Promise<boolean> {
   }
   let next: Date;
   try {
-    next = CronExpressionParser.parse(expr).next().toDate();
+    // The expression reads on the workflow timezone's wall clock when one
+    // is pinned, else the server timezone (the pre-timezone behavior). A
+    // stored definition that predates validation, or was edited straight
+    // in the database, can still carry a bad expression or zone: log and
+    // skip that workflow, never abort the sweep.
+    next = nextCronDate(expr, wf.definition.trigger?.timezone);
   } catch (err) {
-    console.error(`[scheduler] workflow "${wf.name}" has a bad cron expression, skipping`, err);
+    console.error(
+      `[scheduler] workflow "${wf.name}" has a bad cron expression or timezone, skipping`,
+      err,
+    );
     return false;
   }
 

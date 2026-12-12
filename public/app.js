@@ -39,12 +39,23 @@ function pill(status) {
   return `<span class="pill ${esc(status)}">${esc(status)}</span>`;
 }
 
-function fmtTime(s) {
+function fmtTime(s, timeZone) {
   if (!s) return '';
-  return new Date(s).toLocaleString(undefined, {
-    year: 'numeric', month: 'numeric', day: 'numeric',
-    hour: 'numeric', minute: '2-digit',
-  });
+  try {
+    return new Date(s).toLocaleString(undefined, {
+      year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: 'numeric', minute: '2-digit',
+      ...(timeZone ? { timeZone } : {}),
+    });
+  } catch {
+    // Stored zone the browser does not know: fall back to local time.
+    return fmtTime(s);
+  }
+}
+
+// "America/Los_Angeles" reads like raw config in the UI; show the city.
+function tzLabel(timezone) {
+  return String(timezone).split('/').pop().replaceAll('_', ' ');
 }
 
 async function refreshHealth() {
@@ -71,7 +82,7 @@ async function refreshWorkflows() {
       (w) => `<div class="row ${state.selectedWf === w.id ? 'selected' : ''}" data-wf="${esc(w.id)}">
         <div class="grow">
           <div class="name">${esc(w.name)}</div>
-          <div class="sub">${w.definition?.trigger?.type === 'cron' ? 'cron ' + esc(w.definition.trigger.cron ?? '') : 'manual'}${w.next_run_at ? ' &middot; next ' + fmtTime(w.next_run_at) : ''}</div>
+          <div class="sub">${w.definition?.trigger?.type === 'cron' ? 'cron ' + esc(w.definition.trigger.cron ?? '') + (w.definition.trigger.timezone ? ' (' + esc(tzLabel(w.definition.trigger.timezone)) + ')' : '') : 'manual'}${w.next_run_at ? ' <span class="keep">next ' + fmtTime(w.next_run_at, w.definition?.trigger?.timezone) + '</span>' : ''}</div>
         </div>
         <button class="runBtn" data-wf="${esc(w.id)}">Run</button>
       </div>`,

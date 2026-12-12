@@ -1,6 +1,6 @@
 import pool from './db.js';
 import type { PoolClient } from 'pg';
-import { CronExpressionParser } from 'cron-parser';
+import { isValidTimezone, nextCronDate } from './cron.js';
 import {
   DEFAULT_MAX_ATTEMPTS,
   MAX_ALLOWED_ATTEMPTS,
@@ -109,7 +109,7 @@ export interface StepDefinition {
 
 export interface WorkflowDefinition {
   version: number;
-  trigger?: { type?: string; cron?: string };
+  trigger?: { type?: string; cron?: string; timezone?: string };
   steps?: StepDefinition[];
   /** Overall run deadline in seconds from when execution first starts. */
   deadlineSeconds?: number;
@@ -146,11 +146,27 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
     if (typeof cron !== 'string' || cron.length === 0) {
       throw new Error('cron trigger requires a cron expression');
     }
+    // Optional IANA timezone (phase 4): the expression reads on that
+    // zone's wall clock instead of the server's. Validated here for the
+    // same reason as the expression itself: a bad zone accepted now would
+    // silently never fire, or fire at the wrong hour, later.
+    const timezone = trigger.timezone;
+    if (timezone !== undefined && !isValidTimezone(timezone)) {
+      throw new Error(
+        `invalid timezone: ${JSON.stringify(timezone)} (expected an IANA name like "America/Los_Angeles")`,
+      );
+    }
     try {
-      CronExpressionParser.parse(cron);
+      // Compute one occurrence, not just parse: a zone the runtime accepts
+      // but the cron engine cannot use must fail here, not in the scheduler.
+      nextCronDate(cron, timezone as string | undefined);
     } catch {
       throw new Error(`invalid cron expression: ${JSON.stringify(cron)}`);
     }
+  } else if (trigger?.timezone !== undefined) {
+    // A timezone on a manual or webhook trigger would be silently ignored,
+    // which reads as "scheduled in my zone" while doing nothing. Say so.
+    throw new Error('timezone only applies to cron triggers');
   }
   // Overall run deadline (phase 3, decision 6): seconds from when execution
   // first starts, at most one day.

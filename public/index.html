@@ -73,7 +73,8 @@
   .row:hover { background: #fafafa; }
   .row.selected { background: #f0f7ff; }
   .row .name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .row .sub { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .sub { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .row .sub .keep { white-space: nowrap; }
   .row .grow { flex: 1; min-width: 0; }
   button {
     font: inherit;
