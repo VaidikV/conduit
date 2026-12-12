@@ -15,6 +15,7 @@ import {
 } from '../lib/queue.js';
 import { executeBranch, executeRun, type RunOutcome } from '../lib/executor.js';
 import { startDeadLetterAlerts } from '../lib/deadLetterAlerts.js';
+import { warnIfPreviousKeySet } from '../lib/secrets.js';
 
 const workerId = `worker-${randomUUID().slice(0, 8)}`;
 let draining = false;
@@ -119,6 +120,7 @@ async function drain(): Promise<void> {
 
 async function main(): Promise<void> {
   console.log(`[${workerId}] starting, listening for jobs`);
+  warnIfPreviousKeySet(workerId);
   await listenForJobs('default', () => {
     // A failed drain (DB blip, poison job) must log, not crash the worker
     // as an unhandled rejection. The 30s poll retries the queue.

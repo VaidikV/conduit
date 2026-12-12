@@ -11,6 +11,15 @@
 // Secrets are interpolated into step configs as {{ secrets.NAME }} at
 // execution time only, and scrubbed from outputs and errors before anything
 // is written to the ledger or returned by the API.
+//
+// Master-key rotation (phase 4, item 6): envelope encryption makes rotation
+// cheap, because only the wrapped DEKs change, never the ciphertexts. Set
+// CONDUIT_SECRETS_KEY to the new key and CONDUIT_SECRETS_KEY_PREVIOUS to the
+// old one, restart every process (env is read at boot): new secrets wrap
+// under the new key, old ones still decrypt through the previous-key
+// fallback. Then `npm run secrets:rotate` re-wraps every DEK under the new
+// key in one transaction. Finally remove CONDUIT_SECRETS_KEY_PREVIOUS,
+// restart every process again, and rerun the command to verify.
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import pool from './db.js';
 
@@ -22,23 +31,83 @@ const DEK_BYTES = 32;
 const IV_BYTES = 12;
 
 export class SecretsNotConfiguredError extends Error {
-  constructor() {
-    super('secrets are not configured: set CONDUIT_SECRETS_KEY to a base64 32-byte key');
+  constructor(
+    message = 'secrets are not configured: set CONDUIT_SECRETS_KEY to a base64 32-byte key',
+  ) {
+    super(message);
     this.name = 'SecretsNotConfiguredError';
   }
 }
 
-export function getMasterKey(): Buffer {
-  const raw = process.env.CONDUIT_SECRETS_KEY;
-  if (!raw) throw new SecretsNotConfiguredError();
-  let key: Buffer;
-  try {
-    key = Buffer.from(raw, 'base64');
-  } catch {
-    throw new SecretsNotConfiguredError();
+function parseMasterKey(raw: string | undefined, varName: string): Buffer | null {
+  if (raw === undefined || raw.trim() === '') return null;
+  // Whitespace inside a pasted key and the url-safe alphabet both decoded
+  // fine under the old lenient parser, so keep accepting them. Everything
+  // else must be clean base64: Buffer.from(..., 'base64') silently ignores
+  // characters outside the alphabet, so a mangled key could still decode to
+  // 32 bytes and then fail every decryption with a confusing error. Reject
+  // it up front, naming the variable, never the value.
+  const trimmed = raw.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)) {
+    throw new SecretsNotConfiguredError(
+      `${varName} is not valid base64: set it to a base64 32-byte key`,
+    );
   }
-  if (key.length !== DEK_BYTES) throw new SecretsNotConfiguredError();
+  const key = Buffer.from(trimmed, 'base64');
+  if (key.length !== DEK_BYTES) {
+    throw new SecretsNotConfiguredError(
+      `${varName} must decode to exactly 32 bytes: set it to a base64 32-byte key`,
+    );
+  }
   return key;
+}
+
+export function getMasterKey(): Buffer {
+  const key = parseMasterKey(process.env.CONDUIT_SECRETS_KEY, 'CONDUIT_SECRETS_KEY');
+  if (!key) throw new SecretsNotConfiguredError();
+  return key;
+}
+
+/**
+ * The previous master key during a rotation, or null when no rotation is in
+ * flight. It is decrypt-only: nothing new is ever wrapped under it. A set
+ * but malformed value throws instead of being ignored, because silently
+ * dropping it would strand every not-yet-rotated secret.
+ */
+export function getPreviousMasterKey(): Buffer | null {
+  return parseMasterKey(
+    process.env.CONDUIT_SECRETS_KEY_PREVIOUS,
+    'CONDUIT_SECRETS_KEY_PREVIOUS',
+  );
+}
+
+/**
+ * One boot log line when a rotation is unfinished, so a forgotten previous
+ * key is visible in the logs instead of silently keeping the old key live.
+ * A malformed previous key logs its error here too, at boot, not on the
+ * first run that happens to need it.
+ */
+export function warnIfPreviousKeySet(label: string): void {
+  // A set but malformed current key is a boot-time log too, not a surprise
+  // on the first secret creation or run. Unset is fine: secrets are opt-in.
+  if (process.env.CONDUIT_SECRETS_KEY?.trim()) {
+    try {
+      getMasterKey();
+    } catch (err) {
+      console.error(`[${label}] ${err instanceof Error ? err.message : err}`);
+    }
+  }
+  try {
+    if (getPreviousMasterKey()) {
+      console.log(
+        `[${label}] CONDUIT_SECRETS_KEY_PREVIOUS is set: rotation not finished, ` +
+          'run npm run secrets:rotate, then remove it, restart every process, ' +
+          'and rerun npm run secrets:rotate to verify',
+      );
+    }
+  } catch (err) {
+    console.error(`[${label}] ${err instanceof Error ? err.message : err}`);
+  }
 }
 
 export interface EncryptedSecret {
@@ -68,6 +137,10 @@ function decryptWithKey(key: Buffer, ivB64: string, ciphertextB64: string): Buff
 
 export function encryptSecretValue(value: string): EncryptedSecret {
   const masterKey = getMasterKey();
+  // A malformed previous key blocks creation too: it means a rotation is
+  // misconfigured, and quietly writing new secrets while old ones are
+  // stranded behind a typo'd key helps nobody.
+  getPreviousMasterKey();
   const dek = randomBytes(DEK_BYTES);
   const data = encryptWithKey(dek, Buffer.from(value, 'utf8'));
   const wrapped = encryptWithKey(masterKey, dek);
@@ -79,10 +152,160 @@ export function encryptSecretValue(value: string): EncryptedSecret {
   };
 }
 
+export class SecretDecryptError extends Error {
+  constructor() {
+    super(
+      'cannot decrypt secret: its data key does not unwrap under ' +
+        'CONDUIT_SECRETS_KEY or CONDUIT_SECRETS_KEY_PREVIOUS, or its ' +
+        'stored value does not decrypt',
+    );
+    this.name = 'SecretDecryptError';
+  }
+}
+
+/**
+ * Unwrap a DEK, trying the current master key first and the previous key
+ * second. The GCM auth tag is the proof of which key wrapped it, so no
+ * key-id column is needed. Reports which key matched so rotation knows
+ * what still needs re-wrapping.
+ */
+function unwrapDek(parts: EncryptedSecret): { dek: Buffer; underPrevious: boolean } {
+  const current = getMasterKey();
+  try {
+    const dek = decryptWithKey(current, parts.wrappedDekIv, parts.wrappedDek);
+    if (dek.length !== DEK_BYTES) throw new SecretDecryptError();
+    return { dek, underPrevious: false };
+  } catch (err) {
+    if (err instanceof SecretDecryptError) throw err;
+    // Fall through to the previous key, if one is configured.
+  }
+  const previous = getPreviousMasterKey();
+  if (previous && !previous.equals(current)) {
+    try {
+      const dek = decryptWithKey(previous, parts.wrappedDekIv, parts.wrappedDek);
+      if (dek.length !== DEK_BYTES) throw new SecretDecryptError();
+      return { dek, underPrevious: true };
+    } catch (err) {
+      if (err instanceof SecretDecryptError) throw err;
+      // Neither key unwraps it: wrong keys, or a corrupted row.
+    }
+  }
+  throw new SecretDecryptError();
+}
+
 export function decryptSecretValue(parts: EncryptedSecret): string {
-  const masterKey = getMasterKey();
-  const dek = decryptWithKey(masterKey, parts.wrappedDekIv, parts.wrappedDek);
-  return decryptWithKey(dek, parts.iv, parts.ciphertext).toString('utf8');
+  const { dek } = unwrapDek(parts);
+  try {
+    return decryptWithKey(dek, parts.iv, parts.ciphertext).toString('utf8');
+  } catch {
+    throw new SecretDecryptError();
+  }
+}
+
+export interface RotationResult {
+  total: number;
+  rotated: number;
+  alreadyCurrent: number;
+}
+
+export class RotationError extends Error {
+  readonly undecryptable: string[];
+  constructor(undecryptable: string[]) {
+    super(
+      `rotation aborted, nothing changed: ${undecryptable.length} secrets ` +
+        'do not decrypt under CONDUIT_SECRETS_KEY or ' +
+        'CONDUIT_SECRETS_KEY_PREVIOUS (data key unwrap or value decrypt ' +
+        `failed, check the keys first, then the rows): ${undecryptable.join(', ')}`,
+    );
+    this.name = 'RotationError';
+    this.undecryptable = undecryptable;
+  }
+}
+
+/**
+ * Re-wrap every secret DEK that still sits under the previous master key,
+ * under the current one. One transaction, rows locked FOR UPDATE: either
+ * every secret ends up under the current key or nothing changes, so the
+ * operator never has to guess how far a failed rotation got. Ciphertexts
+ * and value IVs are untouched, and updated_at is left alone because the
+ * value did not change. Idempotent: a second run rotates zero. With no
+ * previous key configured this is a verification pass that proves every
+ * stored secret unwraps and decrypts under the current key.
+ */
+export async function rotateSecrets(): Promise<RotationResult> {
+  const current = getMasterKey();
+  // Validate the previous key before opening the transaction, so a typo
+  // fails fast instead of mid-rotation.
+  const previous = getPreviousMasterKey();
+  if (previous && previous.equals(current)) {
+    // The operator forgot to change the current key. Rotating would report
+    // success and say the previous key is safe to remove while the old key
+    // is still the live one, so fail loudly instead.
+    throw new Error(
+      'rotation aborted, nothing changed: CONDUIT_SECRETS_KEY_PREVIOUS is ' +
+        'the same key as CONDUIT_SECRETS_KEY, set CONDUIT_SECRETS_KEY to ' +
+        'the new key first',
+    );
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Bounded wait for row locks: a stuck transaction holding a secret row
+    // must fail this command with a clear error, not hang it forever.
+    await client.query("SET LOCAL lock_timeout = '10s'");
+    const { rows } = await client.query(
+      `SELECT id, workflow_id, name, iv, ciphertext, wrapped_dek, wrapped_dek_iv
+       FROM secrets ORDER BY workflow_id, name FOR UPDATE`,
+    );
+    const undecryptable: string[] = [];
+    let rotated = 0;
+    for (const r of rows) {
+      let unwrapped: { dek: Buffer; underPrevious: boolean };
+      try {
+        unwrapped = unwrapDek({
+          iv: r.iv as string,
+          ciphertext: r.ciphertext as string,
+          wrappedDek: r.wrapped_dek as string,
+          wrappedDekIv: r.wrapped_dek_iv as string,
+        });
+      } catch (err) {
+        if (err instanceof SecretDecryptError) {
+          undecryptable.push(`${r.workflow_id as string}/${r.name as string}`);
+          continue;
+        }
+        throw err;
+      }
+      // Prove the value itself decrypts under the unwrapped DEK, in memory
+      // only, so a corrupted ciphertext aborts the rotation instead of
+      // being blessed as rotated. The plaintext is never stored or printed.
+      try {
+        decryptWithKey(unwrapped.dek, r.iv as string, r.ciphertext as string);
+      } catch {
+        undecryptable.push(`${r.workflow_id as string}/${r.name as string}`);
+        continue;
+      }
+      if (!unwrapped.underPrevious) continue;
+      const wrapped = encryptWithKey(current, unwrapped.dek);
+      await client.query(
+        `UPDATE secrets SET wrapped_dek = $1, wrapped_dek_iv = $2 WHERE id = $3`,
+        [wrapped.ciphertext, wrapped.iv, r.id as string],
+      );
+      rotated += 1;
+    }
+    if (undecryptable.length > 0) {
+      await client.query('ROLLBACK');
+      throw new RotationError(undecryptable);
+    }
+    await client.query('COMMIT');
+    return { total: rows.length, rotated, alreadyCurrent: rows.length - rotated };
+  } catch (err) {
+    if (!(err instanceof RotationError)) {
+      await client.query('ROLLBACK').catch(() => undefined);
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export function validateSecretName(name: unknown): asserts name is string {

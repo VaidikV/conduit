@@ -15,6 +15,7 @@ import {
   validateSecretName,
   validateSecretValue,
   SecretsNotConfiguredError,
+  warnIfPreviousKeySet,
   type EncryptedSecret,
 } from '../lib/secrets.js';
 
@@ -661,4 +662,5 @@ app.use(
 const port = Number(process.env.PORT ?? process.env.API_PORT ?? 3000);
 app.listen(port, () => {
   console.log(`[api] listening on :${port}`);
+  warnIfPreviousKeySet('api');
 });

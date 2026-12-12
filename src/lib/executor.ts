@@ -1248,9 +1248,12 @@ export async function executeBranch(opts: {
       ? undefined
       : new Date(drows[0].deadline_at as string).getTime();
   const workflowId = drows[0]?.workflow_id as string;
-  // Branch steps get the same secrets as main steps, loaded from the run.
-  const secrets = await loadSecretsForRun(runId);
   try {
+    // Branch steps get the same secrets as main steps, loaded from the run.
+    // Inside the try: a decrypt failure (for example a worker still on the
+    // old master key mid-rotation) must count into the join and fail the
+    // run, not strand the join in 'waiting' while the parent polls forever.
+    const secrets = await loadSecretsForRun(runId);
     for (let j = 0; j < steps.length; j++) {
       const outcome = await executeOneStep(
         runId,

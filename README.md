@@ -54,7 +54,7 @@ curl localhost:3000/runs/<runId>   # steps, attempts, outputs, errors
 
 The `heartbeat` workflow fires every minute on its own, so you can watch the scheduler enqueue without touching anything. A local receiver for the seed workflows lives in `scripts/receiver.mjs`.
 
-Named secrets are opt-in: set `CONDUIT_SECRETS_KEY` in `.env` to a base64 32-byte key (generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`), then store a secret with `POST /workflows/:id/secrets` and use it as `{{ secrets.NAME }}` in a step. Without the key, everything else works and secrets simply cannot be created.
+Named secrets are opt-in: set `CONDUIT_SECRETS_KEY` in `.env` to a base64 32-byte key (generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`), then store a secret with `POST /workflows/:id/secrets` and use it as `{{ secrets.NAME }}` in a step. Without the key, everything else works and secrets simply cannot be created. To rotate the master key: set `CONDUIT_SECRETS_KEY` to the new key and `CONDUIT_SECRETS_KEY_PREVIOUS` to the old key, restart every process, run `npm run secrets:rotate` (it re-wraps every secret's data key under the new key in one transaction, values are never re-encrypted), then remove `CONDUIT_SECRETS_KEY_PREVIOUS`, restart every process again, and run `npm run secrets:rotate` once more: with no previous key set it only verifies, proving nothing was stranded under the old key.
 
 A minimal workflow looks like this:
 
