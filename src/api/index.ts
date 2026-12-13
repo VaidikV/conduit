@@ -418,6 +418,13 @@ app.delete('/workflows/:id/secrets/:name', handle(async (req, res) => {
 // failure rates, aggregated from the run_events table. A workflow with no
 // runs appears with zeros. Optional ?workflowId= narrows to one workflow.
 app.get('/metrics', handle(async (req, res) => {
+  // Strict like GET /jobs: a typo'd workflowId silently ignored would
+  // report every workflow when the operator asked for one.
+  const unknown = Object.keys(req.query).filter((k) => k !== 'workflowId');
+  if (unknown.length > 0) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown[0]}` });
+    return;
+  }
   if (
     req.query.workflowId !== undefined &&
     (typeof req.query.workflowId !== 'string' ||
@@ -527,7 +534,15 @@ app.get('/runs/:id', handle(async (req, res) => {
 
 app.get('/jobs/:id', handle(async (req, res) => {
   const { rows } = await pool.query(
-    'SELECT id, kind, status, attempts, claimed_by, created_at, updated_at FROM jobs WHERE id = $1',
+    `SELECT j.id, j.kind, j.status, j.attempts, j.claimed_by, j.created_at,
+            j.updated_at, r.workflow_id, w.name AS workflow_name
+     FROM jobs j
+     LEFT JOIN workflow_runs r ON r.id = CASE
+            WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN (j.payload->>'runId')::uuid
+          END
+     LEFT JOIN workflows w ON w.id = r.workflow_id
+     WHERE j.id = $1`,
     [req.params.id],
   );
   if (rows.length === 0) {
@@ -537,27 +552,55 @@ app.get('/jobs/:id', handle(async (req, res) => {
   res.json(rows[0]);
 }));
 
-// Dead-letter visibility: list jobs, optionally filtered by status.
-// GET /jobs?status=dead is the dead-letter queue. Each row also carries
-// last_error, the newest step error recorded for its run, so the operator
-// sees why a job died before deciding to replay it. A payload whose runId
-// is not a UUID simply has no last_error.
+// Dead-letter visibility: list jobs, optionally filtered by status
+// and/or workflowId. GET /jobs?status=dead is the dead-letter queue, and
+// the workflowId filter matches the batch replay scope exactly, so what
+// the operator sees is what a filtered replay would pick. Each row also
+// carries last_error, the newest step error recorded for its run, and the
+// workflow id and name, so the operator sees why a job died and whose it
+// is before deciding to replay it. A payload whose runId is not a UUID
+// simply has no last_error and no workflow. The inner query picks the
+// 100 rows first, with the workflow filter as a lowercased-text IN over
+// the workflow's run ids (no payload cast can throw, uppercase runIds
+// match, the planner hashes instead of checking every dead job; see
+// queue.ts). Only those 100 rows then join to their run by primary key,
+// and the last_error lateral keys off the joined run id so it uses the
+// step_executions run index instead of scanning step history per job.
 const JOB_LIST_SELECT = `
   SELECT j.id, j.queue, j.kind, j.status, j.attempts, j.max_attempts,
          j.replay_count, j.payload, j.claimed_by, j.created_at, j.updated_at,
-         le.error AS last_error
-  FROM jobs j
+         le.error AS last_error, r.workflow_id, w.name AS workflow_name
+  FROM (
+    SELECT * FROM jobs
+    WHERE ($1::text IS NULL OR status = $1)
+      AND ($2::uuid IS NULL OR lower(payload->>'runId') IN (
+        SELECT id::text FROM workflow_runs WHERE workflow_id = $2::uuid
+      ))
+    ORDER BY updated_at DESC LIMIT 100
+  ) j
+  LEFT JOIN workflow_runs r ON r.id = CASE
+          WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          THEN (j.payload->>'runId')::uuid
+        END
+  LEFT JOIN workflows w ON w.id = r.workflow_id
   LEFT JOIN LATERAL (
     SELECT se.error FROM step_executions se
-    WHERE se.run_id = CASE
-            WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-            THEN (j.payload->>'runId')::uuid
-          END
+    WHERE se.run_id = r.id
       AND se.error IS NOT NULL
     ORDER BY se.finished_at DESC NULLS LAST, se.step_index DESC
     LIMIT 1
-  ) le ON true`;
+  ) le ON true
+  ORDER BY j.updated_at DESC`;
 app.get('/jobs', handle(async (req, res) => {
+  // Strict like batch replay: a typo'd parameter silently ignored would
+  // show the operator a wider pile than the one they asked for.
+  const unknown = Object.keys(req.query).filter(
+    (k) => k !== 'status' && k !== 'workflowId',
+  );
+  if (unknown.length > 0) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown[0]}` });
+    return;
+  }
   const status = req.query.status;
   if (
     status !== undefined &&
@@ -566,13 +609,17 @@ app.get('/jobs', handle(async (req, res) => {
     res.status(400).json({ error: `status must be one of: ${JOB_STATUSES.join(', ')}` });
     return;
   }
-  const { rows } =
-    status === undefined
-      ? await pool.query(`${JOB_LIST_SELECT} ORDER BY j.updated_at DESC LIMIT 100`)
-      : await pool.query(
-          `${JOB_LIST_SELECT} WHERE j.status = $1 ORDER BY j.updated_at DESC LIMIT 100`,
-          [status],
-        );
+  if (
+    req.query.workflowId !== undefined &&
+    (typeof req.query.workflowId !== 'string' ||
+      !UUID_RE.test(req.query.workflowId))
+  ) {
+    res.status(400).json({ error: 'workflowId must be a UUID' });
+    return;
+  }
+  const workflowId =
+    typeof req.query.workflowId === 'string' ? req.query.workflowId : null;
+  const { rows } = await pool.query(JOB_LIST_SELECT, [status ?? null, workflowId]);
   res.json(rows);
 }));
 
@@ -582,22 +629,36 @@ app.get('/jobs', handle(async (req, res) => {
 // stampede the downstream that just recovered. The response says how many
 // were replayed and how many dead jobs remain, so draining a bigger pile
 // is a loop the operator controls. An empty pile is a 200 with zero
-// replayed, not an error: the desired state already holds.
+// replayed, not an error: the desired state already holds. The optional
+// workflowId (item 7) narrows the pile to one workflow, for when one
+// downstream recovers before another; `remaining` then counts only that
+// workflow's pile. A workflowId that names no workflow is an empty pile,
+// the same answer GET /metrics gives, not an error.
 app.post('/jobs/replay', handle(async (req, res) => {
   // Strict on purpose: an ignored parameter here means replaying more
-  // jobs than the operator asked for. Only status and limit exist, and
-  // they live in the query string, not the body.
+  // jobs than the operator asked for. Only status, limit, and workflowId
+  // exist, and they live in the query string, not the body.
   const unknown = Object.keys(req.query).filter(
-    (k) => k !== 'status' && k !== 'limit',
+    (k) => k !== 'status' && k !== 'limit' && k !== 'workflowId',
   );
   if (unknown.length > 0) {
     res.status(400).json({ error: `unknown query parameter: ${unknown[0]}` });
     return;
   }
   if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
-    res.status(400).json({ error: 'batch replay takes no body; use status and limit query parameters' });
+    res.status(400).json({ error: 'batch replay takes no body; use status, limit, and workflowId query parameters' });
     return;
   }
+  if (
+    req.query.workflowId !== undefined &&
+    (typeof req.query.workflowId !== 'string' ||
+      !UUID_RE.test(req.query.workflowId))
+  ) {
+    res.status(400).json({ error: 'workflowId must be a UUID' });
+    return;
+  }
+  const workflowId =
+    typeof req.query.workflowId === 'string' ? req.query.workflowId : null;
   if (req.query.status !== 'dead') {
     res.status(400).json({ error: 'status query parameter must be dead' });
     return;
@@ -615,12 +676,13 @@ app.post('/jobs/replay', handle(async (req, res) => {
       return;
     }
   }
-  const result = await replayDeadJobs(limit);
+  const result = await replayDeadJobs(limit, workflowId);
   res.json({
     replayed: result.jobIds.length,
     jobIds: result.jobIds,
     remaining: result.remaining,
     limit,
+    workflowId,
   });
 }));
 

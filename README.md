@@ -98,9 +98,9 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `POST /workflows/:id/trigger` | Start a webhook-triggered run (bearer secret or HMAC signature, deduped by event id) |
 | `GET /workflows/:id/runs` | Recent runs for a workflow |
 | `GET /runs/:id` | Run plus its step executions |
-| `GET /jobs?status=dead` | Dead-letter queue |
+| `GET /jobs?status=dead` | Dead-letter queue (`&workflowId=` narrows to one workflow; rows carry the workflow name and last error) |
 | `POST /jobs/:id/replay` | Replay a dead job with fresh budgets |
-| `POST /jobs/replay?status=dead` | Replay dead jobs in one bounded batch, oldest first (`limit` 1 to 500, default 100; response reports how many remain) |
+| `POST /jobs/replay?status=dead` | Replay dead jobs in one bounded batch, oldest first (`limit` 1 to 500, default 100; `&workflowId=` narrows to one workflow; response reports how many remain in scope) |
 | `GET /metrics` | Per-workflow runs, failure rate, average and p95 duration (`?workflowId=` narrows to one) |
 | `POST /workflows/:id/secrets` | Create or replace a named secret (the value is never returned) |
 | `GET /workflows/:id/secrets` | List a workflow's secret names |

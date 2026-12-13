@@ -5,7 +5,7 @@ const esc = (s) =>
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]));
 
-const state = { workflows: [], selectedWf: null, runs: [], selectedRun: null, replayingAll: false };
+const state = { workflows: [], selectedWf: null, runs: [], selectedRun: null, replayingAll: false, deadWf: '' };
 
 const EXAMPLE_DEF = {
   version: 1,
@@ -51,6 +51,15 @@ function fmtTime(s, timeZone) {
     // Stored zone the browser does not know: fall back to local time.
     return fmtTime(s);
   }
+}
+
+// Dead-letter rows are narrow: "Dec 13, 3:50 AM" fits one line where the
+// full numeric date wraps and strands the AM on its own line.
+function fmtTimeShort(s) {
+  if (!s) return '';
+  return new Date(s).toLocaleString(undefined, {
+    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  });
 }
 
 // "America/Los_Angeles" reads like raw config in the UI; show the city.
@@ -225,49 +234,123 @@ async function refreshRunDetail() {
   return run.status;
 }
 
-async function refreshDead() {
+// Workflow names are not unique. When two share a name, the label gains
+// a short id so the filter, the rows, and the confirm can never point at
+// the wrong pile while reading identically.
+function wfLabel(w) {
+  const dup = state.workflows.some((o) => o.id !== w.id && o.name === w.name);
+  return dup ? `${w.name} (${w.id.slice(0, 8)})` : w.name;
+}
+
+function wireDeadFilter(el) {
+  const sel = el.querySelector('#deadWfFilter');
+  if (!sel) return;
+  sel.addEventListener('change', () => {
+    if (state.replayingAll) {
+      sel.value = state.deadWf;
+      return;
+    }
+    state.deadWf = sel.value;
+    // Force: the select keeps focus after a change, and the focus guard
+    // exists for the tick, not for the operator's own change.
+    refreshDead(true).catch(() => {});
+  });
+}
+
+async function refreshDead(force = false) {
   // While a Replay all drain runs, the 5s tick must not rebuild the list
   // with a fresh enabled button and let a second drain start.
   if (state.replayingAll) return;
-  const jobs = await api('/jobs?status=dead');
-  // A tick fetch already in flight when the drain started resolves here:
-  // do not rebuild the list mid-drain.
-  if (state.replayingAll) return;
+  // The tick rebuild would destroy the filter select mid-use: skip while
+  // it has focus, the next tick after blur refreshes the list.
+  if (!force && document.activeElement?.id === 'deadWfFilter') return;
+  const deadWf = state.deadWf;
+  const jobs = await api(
+    deadWf ? `/jobs?status=dead&workflowId=${encodeURIComponent(deadWf)}` : '/jobs?status=dead',
+  );
+  // A tick fetch already in flight when the drain started, or when the
+  // filter changed, resolves here: do not rebuild with stale scope.
+  if (state.replayingAll || state.deadWf !== deadWf) return;
+  if (!force && document.activeElement?.id === 'deadWfFilter') return;
   const el = $('deadList');
+  const selectedWf = state.workflows.find((w) => w.id === deadWf);
+  const wfName = selectedWf?.name;
+  // The filter select shows whenever there is a pile to scope, and stays
+  // while a filter is active so an empty filtered pile can be unscoped.
+  const filterHtml =
+    jobs.length > 0 || deadWf
+      ? `<select id="deadWfFilter" class="dead-filter" aria-label="Filter dead jobs by workflow">
+           <option value="">All workflows</option>
+           ${state.workflows
+             .map(
+               (w) =>
+                 `<option value="${esc(w.id)}"${w.id === deadWf ? ' selected' : ''}>${esc(wfLabel(w))}</option>`,
+             )
+             .join('')}
+           ${deadWf && !wfName ? `<option value="${esc(deadWf)}" selected>${esc(deadWf.slice(0, 8))}</option>` : ''}
+         </select>`
+      : '';
   if (jobs.length === 0) {
-    el.innerHTML = '<p class="empty">No dead jobs.</p>';
+    el.innerHTML =
+      (filterHtml ? `<div class="row" style="padding:0 8px 10px 0">${filterHtml}</div>` : '') +
+      `<p class="empty">${deadWf ? 'No dead jobs for this workflow.' : 'No dead jobs.'}</p>`;
+    wireDeadFilter(el);
     return;
   }
   const countLabel =
     jobs.length >= 100 ? '100+ dead jobs' : `${jobs.length} dead ${jobs.length === 1 ? 'job' : 'jobs'}`;
   el.innerHTML =
     `<div class="row" style="padding:0 8px 10px 0">
-       <div class="grow"><div class="sub">${countLabel}</div></div>
-       <button class="ghost" id="replayAllBtn">Replay all</button>
+       <div class="sub keep">${countLabel}</div>
+       ${filterHtml}
+       <button class="ghost" id="replayAllBtn">Replay all (${jobs.length >= 100 ? '100+' : jobs.length})</button>
      </div>` +
     jobs
-      .map(
-        (j) => `<div class="row">
+      .map((j) => {
+        const runId = typeof j.payload?.runId === 'string' ? j.payload.runId : '';
+        const openable = j.workflow_id && /^[0-9a-f-]{36}$/i.test(runId);
+        return `<div class="row"${openable ? ` data-wf="${esc(j.workflow_id)}" data-run="${esc(runId)}" title="Open run"` : ''}>
         <div class="grow">
-          <div class="name mono">${esc(j.id.slice(0, 8))} &middot; ${esc(j.kind)}</div>
-          <div class="sub">${esc(j.attempts)} attempts &middot; ${fmtTime(j.updated_at)}</div>
+          <div class="name mono">${esc(j.id.slice(0, 8))}${j.kind !== 'workflow_run' ? ` &middot; ${esc(j.kind)}` : ''}</div>
+          <div class="sub">${!deadWf && j.workflow_name ? `${esc(wfLabel({ id: j.workflow_id, name: j.workflow_name }))} &middot; ` : ''}${esc(j.attempts)} attempts &middot; <span class="keep">${fmtTimeShort(j.updated_at)}</span></div>
           ${j.last_error ? `<div class="sub" title="${esc(j.last_error)}">${esc(j.last_error)}</div>` : ''}
         </div>
         <button class="ghost replayBtn" data-job="${esc(j.id)}">Replay</button>
-      </div>`,
-      )
+      </div>`;
+      })
       .join('');
+  wireDeadFilter(el);
+  // A dead row opens its run, so why it died is one tap away. Rows with
+  // no workflow (poison payload) have no run to open.
+  el.querySelectorAll('.row[data-run]').forEach((row) => {
+    row.addEventListener('click', async (e) => {
+      if (e.target.closest('.replayBtn')) return;
+      await selectWorkflow(row.dataset.wf);
+      await selectRun(row.dataset.run);
+      $('detailCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
   $('replayAllBtn').addEventListener('click', async (event) => {
     const btn = event.currentTarget;
-    if (!confirm(`Replay ${countLabel}?`)) return;
+    const scope = deadWf ? ` for ${selectedWf ? wfLabel(selectedWf) : 'this workflow'}` : '';
+    if (!confirm(`Replay ${countLabel}${scope}?`)) return;
     btn.disabled = true;
     state.replayingAll = true;
+    // Scope is fixed for the drain: lock the filter and row buttons so
+    // the card cannot claim a different scope than the one replaying.
+    const sel = el.querySelector('#deadWfFilter');
+    if (sel) sel.disabled = true;
+    el.querySelectorAll('.replayBtn').forEach((b) => { b.disabled = true; });
     try {
       // Drain in bounded batches of 100 until the pile is empty. Stop if
       // a batch replays nothing (the rest are locked by another replay),
-      // so this can never spin.
+      // so this can never spin. The filter scope is fixed at click time:
+      // remaining counts only this workflow's pile.
+      const qs = deadWf
+        ? `/jobs/replay?status=dead&workflowId=${encodeURIComponent(deadWf)}`
+        : '/jobs/replay?status=dead';
       for (let i = 0; i < 100; i++) {
-        const r = await api('/jobs/replay?status=dead', { method: 'POST', body: '{}' });
+        const r = await api(qs, { method: 'POST', body: '{}' });
         if (r.remaining === 0 || r.replayed === 0) break;
       }
     } catch (err) {
@@ -275,7 +358,7 @@ async function refreshDead() {
     } finally {
       state.replayingAll = false;
       btn.disabled = false;
-      await refreshDead().catch(() => {});
+      await refreshDead(true).catch(() => {});
     }
   });
   el.querySelectorAll('.replayBtn').forEach((btn) => {

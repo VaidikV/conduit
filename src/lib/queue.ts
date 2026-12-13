@@ -350,18 +350,39 @@ export interface BatchReplayResult {
  * (or a batch racing a single replay) partition the pile instead of
  * double-queueing a job or blocking on each other. A job another replay
  * holds is simply left for the next batch, and shows up in `remaining`.
+ *
+ * An optional workflowId narrows the pile to one workflow (phase 4,
+ * item 7): after one downstream recovers, its workflow's dead jobs replay
+ * without touching another workflow's, whose cause may not be fixed yet.
+ * Jobs carry no workflow column; the payload's runId joins to the run,
+ * and the run names its workflow. Branch jobs carry the parent runId,
+ * so a workflow's dead branches replay with it. A payload whose runId
+ * is not a UUID belongs to no workflow and is never picked by a filtered
+ * batch, the same poison-payload rule as everywhere else. The match
+ * compares run ids as lowercased text instead of casting the payload
+ * value to uuid: no cast can throw on a poison payload, an uppercase
+ * runId still matches, and the planner hashes the workflow's run ids
+ * instead of regex-checking every dead job in the pile. `remaining`
+ * counts only the filtered pile, so a drain loop scoped to one workflow
+ * terminates on its own pile, not on everybody else's.
  */
-export async function replayDeadJobs(limit: number): Promise<BatchReplayResult> {
+export async function replayDeadJobs(
+  limit: number,
+  workflowId: string | null = null,
+): Promise<BatchReplayResult> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const { rows: picked } = await client.query(
-      `SELECT id FROM jobs
-       WHERE status = 'dead'
-       ORDER BY updated_at ASC, id ASC
+      `SELECT j.id FROM jobs j
+       WHERE j.status = 'dead'
+         AND ($2::uuid IS NULL OR lower(j.payload->>'runId') IN (
+           SELECT r.id::text FROM workflow_runs r WHERE r.workflow_id = $2::uuid
+         ))
+       ORDER BY j.updated_at ASC, j.id ASC
        LIMIT $1
-       FOR UPDATE SKIP LOCKED`,
-      [limit],
+       FOR UPDATE OF j SKIP LOCKED`,
+      [limit, workflowId],
     );
     const pickedIds = picked.map((r) => r.id as string);
     const { rows } =
@@ -402,7 +423,12 @@ export async function replayDeadJobs(limit: number): Promise<BatchReplayResult> 
       );
     }
     const { rows: rem } = await client.query(
-      `SELECT COUNT(*) AS n FROM jobs WHERE status = 'dead'`,
+      `SELECT COUNT(*) AS n FROM jobs j
+       WHERE j.status = 'dead'
+         AND ($1::uuid IS NULL OR lower(j.payload->>'runId') IN (
+           SELECT r.id::text FROM workflow_runs r WHERE r.workflow_id = $1::uuid
+         ))`,
+      [workflowId],
     );
     // Notify inside the transaction, delivered on commit (see single replay).
     const queues = [...new Set(rows.map((r) => r.queue as string))];
