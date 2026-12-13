@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import pool from '../lib/db.js';
 import { replayDeadJob, replayDeadJobs } from '../lib/queue.js';
 import {
+  cancelRun,
   scheduleRun,
   triggerWorkflow,
   validateDefinition,
@@ -101,7 +102,36 @@ function handle(fn: AsyncHandler): express.RequestHandler {
   };
 }
 
-const JOB_STATUSES = ['queued', 'claimed', 'running', 'succeeded', 'failed', 'dead'];
+/**
+ * The action endpoints (cancel, single and batch replay) take no body and
+ * no stray parameters: an ignored field or query key would mean acting on
+ * a wider scope than the operator asked for. A non-JSON body is rejected
+ * too, since the JSON parser would otherwise silently drop it. Returns an
+ * error message, or null when the request is clean. `allowedQuery` names
+ * the query keys the endpoint actually reads.
+ */
+function noBodyError(req: express.Request, allowedQuery: string[]): string | null {
+  const unknown = Object.keys(req.query).filter((k) => !allowedQuery.includes(k));
+  if (unknown.length > 0) return `unknown query parameter: ${unknown[0]}`;
+  const length = Number(req.header('content-length') ?? 0);
+  // A chunked body carries no content-length, so transfer-encoding is
+  // body evidence too. Media types are case-insensitive.
+  const hasBody = length > 0 || req.header('transfer-encoding') !== undefined;
+  const type = (req.header('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  if (hasBody && type !== 'application/json') {
+    return 'this endpoint takes no body';
+  }
+  if (
+    req.body &&
+    typeof req.body === 'object' &&
+    (Array.isArray(req.body) || Object.keys(req.body).length > 0)
+  ) {
+    return 'this endpoint takes no body';
+  }
+  return null;
+}
+
+const JOB_STATUSES = ['queued', 'claimed', 'running', 'succeeded', 'failed', 'dead', 'cancelled'];
 const JOB_COLUMNS =
   'id, queue, kind, status, attempts, max_attempts, replay_count, payload, claimed_by, created_at, updated_at';
 
@@ -441,12 +471,13 @@ app.get('/metrics', handle(async (req, res) => {
     `SELECT w.id AS workflow_id, w.name AS workflow_name,
        COUNT(*) FILTER (WHERE e.event_type = 'run_succeeded') AS runs_succeeded,
        COUNT(*) FILTER (WHERE e.event_type = 'run_failed') AS runs_failed,
+       COUNT(*) FILTER (WHERE e.event_type = 'run_cancelled') AS runs_cancelled,
        COUNT(*) FILTER (WHERE e.event_type IN ('step_succeeded', 'step_failed', 'step_skipped', 'step_timeout')) AS steps,
        COUNT(*) FILTER (WHERE e.event_type = 'step_failed') AS step_failures,
        COUNT(*) FILTER (WHERE e.event_type = 'step_timeout') AS timeouts,
        COUNT(*) FILTER (WHERE e.event_type = 'step_skipped') AS steps_skipped,
-       ROUND(AVG(e.duration_ms) FILTER (WHERE e.event_type IN ('run_succeeded', 'run_failed')))::int AS avg_duration_ms,
-       ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY e.duration_ms) FILTER (WHERE e.event_type IN ('run_succeeded', 'run_failed')))::int AS p95_duration_ms
+       ROUND(AVG(e.duration_ms) FILTER (WHERE e.event_type IN ('run_succeeded', 'run_failed', 'run_cancelled')))::int AS avg_duration_ms,
+       ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY e.duration_ms) FILTER (WHERE e.event_type IN ('run_succeeded', 'run_failed', 'run_cancelled')))::int AS p95_duration_ms
      FROM workflows w
      LEFT JOIN run_events e ON e.workflow_id = w.id
      ${where}
@@ -455,8 +486,8 @@ app.get('/metrics', handle(async (req, res) => {
     params,
   );
   const dwhere = workflowId
-    ? `WHERE workflow_id = $1 AND event_type IN ('run_succeeded', 'run_failed')`
-    : `WHERE event_type IN ('run_succeeded', 'run_failed')`;
+    ? `WHERE workflow_id = $1 AND event_type IN ('run_succeeded', 'run_failed', 'run_cancelled')`
+    : `WHERE event_type IN ('run_succeeded', 'run_failed', 'run_cancelled')`;
   const { rows: drows } = await pool.query(
     `SELECT ROUND(AVG(duration_ms))::int AS avg_ms,
        ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms))::int AS p95_ms
@@ -467,14 +498,16 @@ app.get('/metrics', handle(async (req, res) => {
   const workflows = rows.map((r) => {
     const succeeded = Number(r.runs_succeeded);
     const failed = Number(r.runs_failed);
-    const runs = succeeded + failed;
+    const cancelled = Number(r.runs_cancelled);
+    const runs = succeeded + failed + cancelled;
     return {
       workflowId: r.workflow_id,
       workflowName: r.workflow_name,
       runs,
       succeeded,
       failed,
-      failureRate: runs === 0 ? 0 : failed / runs,
+      cancelled,
+      failureRate: succeeded + failed === 0 ? 0 : failed / (succeeded + failed),
       avgDurationMs: r.avg_duration_ms === null ? null : Number(r.avg_duration_ms),
       p95DurationMs: r.p95_duration_ms === null ? null : Number(r.p95_duration_ms),
       steps: Number(r.steps),
@@ -488,18 +521,19 @@ app.get('/metrics', handle(async (req, res) => {
       runs: acc.runs + w.runs,
       succeeded: acc.succeeded + w.succeeded,
       failed: acc.failed + w.failed,
+      cancelled: acc.cancelled + w.cancelled,
       steps: acc.steps + w.steps,
       stepFailures: acc.stepFailures + w.stepFailures,
       timeouts: acc.timeouts + w.timeouts,
     }),
-    { runs: 0, succeeded: 0, failed: 0, steps: 0, stepFailures: 0, timeouts: 0 },
+    { runs: 0, succeeded: 0, failed: 0, cancelled: 0, steps: 0, stepFailures: 0, timeouts: 0 },
   );
   res.json({
     generatedAt: new Date().toISOString(),
     workflows,
     totals: {
       ...totals,
-      failureRate: totals.runs === 0 ? 0 : totals.failed / totals.runs,
+      failureRate: totals.succeeded + totals.failed === 0 ? 0 : totals.failed / (totals.succeeded + totals.failed),
       avgDurationMs: drows[0].avg_ms === null ? null : Number(drows[0].avg_ms),
       p95DurationMs: drows[0].p95_ms === null ? null : Number(drows[0].p95_ms),
     },
@@ -530,6 +564,36 @@ app.get('/runs/:id', handle(async (req, res) => {
     [req.params.id],
   );
   res.json({ ...rows[0], steps: steps.rows });
+}));
+
+// Run cancellation (phase 4, item 8): stop a queued or running run and
+// every job that belongs to it. The run, its jobs, its in-flight step, and
+// a waiting parallel join flip to cancelled in one transaction; a worker
+// mid-step aborts its fetch or backoff within about half a second and no
+// later step starts. Cancelling an already-cancelled run is a no-op 200,
+// so a double click is harmless; a run that already succeeded or failed
+// is a 400, because that history cannot be unwritten.
+app.post('/runs/:id/cancel', handle(async (req, res) => {
+  const bodyError = noBodyError(req, []);
+  if (bodyError) {
+    res.status(400).json({ error: bodyError === 'this endpoint takes no body' ? 'cancel takes no body' : bodyError });
+    return;
+  }
+  const result = await cancelRun(req.params.id);
+  if (!result.ok) {
+    if (result.reason === 'not_found') {
+      res.status(404).json({ error: 'run not found' });
+      return;
+    }
+    res.status(400).json({ error: `run already ${result.status}, it cannot be cancelled` });
+    return;
+  }
+  res.json({
+    id: req.params.id,
+    status: 'cancelled',
+    alreadyCancelled: result.alreadyCancelled,
+    cancelledJobs: result.cancelledJobIds,
+  });
 }));
 
 app.get('/jobs/:id', handle(async (req, res) => {
@@ -638,15 +702,13 @@ app.post('/jobs/replay', handle(async (req, res) => {
   // Strict on purpose: an ignored parameter here means replaying more
   // jobs than the operator asked for. Only status, limit, and workflowId
   // exist, and they live in the query string, not the body.
-  const unknown = Object.keys(req.query).filter(
-    (k) => k !== 'status' && k !== 'limit' && k !== 'workflowId',
-  );
-  if (unknown.length > 0) {
-    res.status(400).json({ error: `unknown query parameter: ${unknown[0]}` });
-    return;
-  }
-  if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
-    res.status(400).json({ error: 'batch replay takes no body; use status, limit, and workflowId query parameters' });
+  const bodyError = noBodyError(req, ['status', 'limit', 'workflowId']);
+  if (bodyError) {
+    res.status(400).json({
+      error: bodyError === 'this endpoint takes no body'
+        ? 'batch replay takes no body; use status, limit, and workflowId query parameters'
+        : bodyError,
+    });
     return;
   }
   if (
@@ -689,10 +751,21 @@ app.post('/jobs/replay', handle(async (req, res) => {
 // Dead-letter replay: a human fixed the cause, give the job fresh budgets.
 // The run resumes from its step ledger instead of restarting.
 app.post('/jobs/:id/replay', handle(async (req, res) => {
+  const bodyError = noBodyError(req, []);
+  if (bodyError) {
+    res.status(400).json({
+      error: bodyError === 'this endpoint takes no body' ? 'replay takes no body' : bodyError,
+    });
+    return;
+  }
   const result = await replayDeadJob(req.params.id);
   if (!result.ok) {
     if (result.reason === 'not_found') {
       res.status(404).json({ error: 'job not found' });
+      return;
+    }
+    if (result.reason === 'run_cancelled') {
+      res.status(400).json({ error: 'the run was cancelled, its jobs cannot be replayed' });
       return;
     }
     res.status(400).json({ error: 'only dead jobs can be replayed' });

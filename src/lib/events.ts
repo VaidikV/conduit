@@ -11,6 +11,7 @@ export type RunEventType =
   | 'run_started'
   | 'run_succeeded'
   | 'run_failed'
+  | 'run_cancelled'
   | 'step_succeeded'
   | 'step_failed'
   | 'step_skipped'

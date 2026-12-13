@@ -1,4 +1,4 @@
-import pool from './db.js';
+import pool, { retryOnDeadlock } from './db.js';
 import type { PoolClient } from 'pg';
 import { isValidTimezone, nextCronDate } from './cron.js';
 import {
@@ -8,7 +8,6 @@ import {
   StepTimeoutError,
   isRetryable,
   retryDelayMs,
-  sleep,
 } from './retry.js';
 import {
   interpolateValue,
@@ -74,10 +73,232 @@ export function branchLedgerIndex(
   );
 }
 
-/** What executeRun reports back: the run finished, or it is paused on a wait. */
+/** What executeRun reports back: finished, paused on a wait, or cancelled. */
 export type RunOutcome =
   | { kind: 'completed' }
-  | { kind: 'waiting'; resumeAt: Date };
+  | { kind: 'waiting'; resumeAt: Date }
+  | { kind: 'cancelled' };
+
+/**
+ * The run was cancelled by an operator (phase 4, item 8). Distinct from a
+ * failure: it is never retried, never recorded as failed, and the worker
+ * finishes the job as cancelled instead of failed.
+ */
+export class RunCancelledError extends Error {
+  readonly cancelled = true as const;
+
+  constructor(runId: string) {
+    super(`run ${runId} was cancelled`);
+    this.name = 'RunCancelledError';
+  }
+}
+
+/** How often a running execution checks whether its run was cancelled. */
+export const CANCEL_POLL_MS = 500;
+
+interface Cancellation {
+  signal: AbortSignal;
+  cancelled: () => boolean;
+  stop: () => void;
+}
+
+/**
+ * Cooperative cancellation (phase 4, item 8).
+ *
+ * Cancelling is a status flip in one transaction (see cancelRun): the run
+ * row becomes 'cancelled' and its queued, claimed, and running jobs become
+ * 'cancelled' with it, so nothing new is ever claimed for the run. Work
+ * already in flight inside a worker cannot be killed from the database,
+ * so the executor cooperates: this watcher polls the run row every
+ * CANCEL_POLL_MS and aborts an AbortSignal when it sees 'cancelled'. The
+ * signal is threaded into the in-flight fetch and the retry backoff
+ * sleep, so a slow step stops within about half a second instead of
+ * running to its timeout, and checks before each step and each attempt
+ * stop anything the abort could not reach. Polling one primary-key row
+ * per executing run is the simple version; a LISTEN/NOTIFY channel would
+ * remove the poll at the cost of a dedicated connection per execution.
+ * A failed poll is logged and retried on the next tick: a DB blip must
+ * not fail (or falsely cancel) a healthy run.
+ */
+function startCancellationWatcher(runId: string): Cancellation {
+  const controller = new AbortController();
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (stopped || controller.signal.aborted) return;
+    pool
+      .query(`SELECT status FROM workflow_runs WHERE id = $1`, [runId])
+      .then(({ rows }) => {
+        if (rows[0]?.status === 'cancelled') controller.abort();
+      })
+      .catch((err) => console.error(`[cancel] poll failed for run ${runId}`, err));
+  }, CANCEL_POLL_MS);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    cancelled: () => controller.signal.aborted,
+    stop: () => {
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
+}
+
+/** Sleep that rejects with RunCancelledError the moment the run is cancelled. */
+function sleepUnlessCancelled(
+  ms: number,
+  runId: string,
+  cancellation: Cancellation,
+): Promise<void> {
+  if (cancellation.cancelled()) return Promise.reject(new RunCancelledError(runId));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new RunCancelledError(runId));
+    };
+    const timer = setTimeout(() => {
+      cancellation.signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    cancellation.signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function isRunCancelled(runId: string): Promise<boolean> {
+  const { rows } = await pool.query(
+    `SELECT status FROM workflow_runs WHERE id = $1`,
+    [runId],
+  );
+  return rows[0]?.status === 'cancelled';
+}
+
+/** Throw RunCancelledError when the run row already says cancelled. */
+async function throwIfRunCancelled(runId: string): Promise<void> {
+  const { rows } = await pool.query(
+    `SELECT status FROM workflow_runs WHERE id = $1`,
+    [runId],
+  );
+  if (rows[0]?.status === 'cancelled') throw new RunCancelledError(runId);
+}
+
+export type CancelResult =
+  | { ok: true; alreadyCancelled: boolean; cancelledJobIds: string[] }
+  | { ok: false; reason: 'not_found' | 'already_finished'; status?: string };
+
+/**
+ * Cancel a run (phase 4, item 8): stop a queued or running run and every
+ * job that belongs to it, in one transaction.
+ *
+ * The run row is locked FOR UPDATE first, so a cancel racing the run's own
+ * finish serializes: whoever flips the status first wins, and the loser
+ * sees a terminal run. A run that already succeeded or failed cannot be
+ * cancelled (400 at the API); cancelling an already-cancelled run is a
+ * no-op success, so a double click or a retried request is harmless.
+ *
+ * Jobs are matched by the payload runId as lowercased text, the same
+ * poison-payload-safe match as batch replay: no cast can throw, an
+ * uppercase runId still matches. Queued jobs (never claimed, parked on a
+ * wait, blocked by a concurrency cap, or a parallel parent polling its
+ * join) and claimed/running jobs (a worker holds them right now) all
+ * become 'cancelled' with their leases cleared, so the claim query, the
+ * reaper, and the heartbeat all leave them alone from here on. The worker
+ * holding a running job notices through its cancellation watcher and
+ * aborts the in-flight step; its finishJob is conditional on the job
+ * still being claimed/running, so it cannot overwrite the cancellation.
+ * Steps already succeeded keep their receipts, the step in flight is
+ * recorded 'cancelled', and a waiting parallel join is cancelled so no
+ * branch outcome can revive it. Dead jobs are left dead: replaying one
+ * whose run is cancelled is refused in queue.ts instead.
+ */
+export async function cancelRun(runId: string): Promise<CancelResult> {
+  // The reaper locks job rows before run rows; this locks the run first.
+  // A cancel landing mid-sweep can deadlock, and the operator must not
+  // see a 500 for it: retry the transaction (see retryOnDeadlock).
+  return retryOnDeadlock(() => cancelRunOnce(runId));
+}
+
+async function cancelRunOnce(runId: string): Promise<CancelResult> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT status, workflow_id, started_at FROM workflow_runs
+       WHERE id = $1 FOR UPDATE`,
+      [runId],
+    );
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'not_found' };
+    }
+    const status = rows[0].status as string;
+    if (status === 'cancelled') {
+      const { rows: jrows } = await client.query(
+        `SELECT id FROM jobs
+         WHERE lower(payload->>'runId') = $1 AND status = 'cancelled'
+         ORDER BY created_at, id`,
+        [runId.toLowerCase()],
+      );
+      await client.query('COMMIT');
+      return {
+        ok: true,
+        alreadyCancelled: true,
+        cancelledJobIds: jrows.map((j) => j.id as string),
+      };
+    }
+    if (status !== 'running') {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'already_finished', status };
+    }
+    await client.query(
+      `UPDATE workflow_runs SET status = 'cancelled', finished_at = now()
+       WHERE id = $1 AND status = 'running'`,
+      [runId],
+    );
+    const { rows: jrows } = await client.query(
+      `UPDATE jobs
+       SET status = 'cancelled', lease_expires_at = NULL, updated_at = now()
+       WHERE lower(payload->>'runId') = $1
+         AND status IN ('queued', 'claimed', 'running')
+       RETURNING id, queue`,
+      [runId.toLowerCase()],
+    );
+    await client.query(
+      `UPDATE step_executions
+       SET status = 'cancelled', error = 'run cancelled', finished_at = now()
+       WHERE run_id = $1 AND status = 'running'`,
+      [runId],
+    );
+    await client.query(
+      `UPDATE parallel_joins
+       SET status = 'cancelled', finished_at = now()
+       WHERE run_id = $1 AND status = 'waiting'`,
+      [runId],
+    );
+    // A cancelled run may have freed a concurrency slot: ring the bell so
+    // a queued run of the same workflow is claimed at once. Inside the
+    // transaction, delivered on commit.
+    const queues = [...new Set([...jrows.map((j) => j.queue as string), 'default'])];
+    for (const qn of queues) {
+      await client.query(`SELECT pg_notify('jobs', $1)`, [qn]);
+    }
+    await client.query('COMMIT');
+    await emitEvent({
+      runId,
+      workflowId: rows[0].workflow_id as string,
+      type: 'run_cancelled',
+      durationMs: Date.now() - new Date(rows[0].started_at as string).getTime(),
+    });
+    return {
+      ok: true,
+      alreadyCancelled: false,
+      cancelledJobIds: jrows.map((j) => j.id as string),
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
 // ---------------------------------------------------------------------------
 
 export interface HttpRequestConfig {
@@ -597,6 +818,9 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
   if (rows.length === 0) {
     throw new Error(`run not found: ${runId}`);
   }
+  if (rows[0].status === 'cancelled') {
+    return { kind: 'cancelled' }; // Cancelled before pickup. Never execute it.
+  }
   if (rows[0].status !== 'running') {
     return { kind: 'completed' }; // Already finished. Never execute a run twice.
   }
@@ -610,6 +834,7 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
   // is recorded failed (with a run_failed event) no matter which step or
   // check threw, instead of leaving the run stuck in 'running'.
   await emitEvent({ runId, workflowId, type: 'run_started' });
+  const cancellation = startCancellationWatcher(runId);
   let outcome: RunOutcome;
   try {
     outcome = await executeRunBody(
@@ -618,13 +843,28 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
       workflowId,
       runStartedAt,
       rows[0].deadline_at as string | null,
+      cancellation,
     );
   } catch (err) {
-    await pool.query(
+    // Cancellation is not a failure: cancelRun already recorded the run
+    // cancelled and emitted run_cancelled. The same holds when a step
+    // failure races a cancel and the cancel landed first: the conditional
+    // flip below matches nothing, and the run's truth is cancelled.
+    if (err instanceof RunCancelledError || cancellation.cancelled()) {
+      return { kind: 'cancelled' };
+    }
+    const { rowCount } = await pool.query(
       `UPDATE workflow_runs SET status = 'failed', finished_at = now()
        WHERE id = $1 AND status = 'running'`,
       [runId],
     );
+    if ((rowCount ?? 0) === 0) {
+      const { rows: srows } = await pool.query(
+        `SELECT status FROM workflow_runs WHERE id = $1`,
+        [runId],
+      );
+      if (srows[0]?.status === 'cancelled') return { kind: 'cancelled' };
+    }
     await emitEvent({
       runId,
       workflowId,
@@ -633,10 +873,13 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
       error: err instanceof Error ? err.message : String(err),
     });
     throw err;
+  } finally {
+    cancellation.stop();
   }
   // A waiting run is paused, not done: no success event, and the outcome
-  // propagates so the worker leaves the requeued job alone.
-  if (outcome.kind === 'waiting') return outcome;
+  // propagates so the worker leaves the requeued job alone. A cancelled
+  // run likewise gets no success event: cancelRun emitted run_cancelled.
+  if (outcome.kind !== 'completed') return outcome;
   await emitEvent({
     runId,
     workflowId,
@@ -652,6 +895,7 @@ async function executeRunBody(
   workflowId: string,
   runStartedAt: number,
   initialDeadlineAt: string | null,
+  cancellation: Cancellation,
 ): Promise<RunOutcome> {
   validateDefinition(def);
 
@@ -711,12 +955,15 @@ async function executeRunBody(
 
   for (let i = 0; i < (def.steps ?? []).length; i++) {
     const step = (def.steps as StepDefinition[])[i];
+    if (cancellation.cancelled()) throw new RunCancelledError(runId);
+    await throwIfRunCancelled(runId);
     // The run deadline is checked before every step: no step starts once
     // the run is out of time. The step itself enforces the earlier of its
     // own timeout and this deadline while it runs. The timeout is recorded
     // on the step that never got to run, so the ledger shows the reason
     // instead of a bare failed run.
     if (runDeadline !== undefined && Date.now() > runDeadline && !completedSteps.has(step.id)) {
+      if (await isRunCancelled(runId)) throw new RunCancelledError(runId);
       const message = `run deadline exceeded after ${deadlineSeconds}s (step "${step.id}" never started)`;
       await pool.query(
         `INSERT INTO step_executions (run_id, step_id, step_index, input, status, error, started_at, finished_at)
@@ -727,11 +974,11 @@ async function executeRunBody(
                input = EXCLUDED.input,
                error = EXCLUDED.error,
                finished_at = now()
-           WHERE step_executions.status NOT IN ('succeeded', 'skipped')`,
+           WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')`,
         [runId, step.id, i, JSON.stringify(step.config ?? {}), message],
       );
       await pool.query(
-        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
         [runId],
       );
       await emitEvent({
@@ -751,8 +998,12 @@ async function executeRunBody(
       const parallelStarted = Date.now();
       let outcome: RunOutcome | null;
       try {
-        outcome = await runParallelStep(runId, i, step, outputs, runDeadline);
+        outcome = await runParallelStep(runId, i, step, outputs, runDeadline, cancellation);
       } catch (err) {
+        if (err instanceof RunCancelledError) throw err;
+        if (err instanceof StepTimeoutError && (await isRunCancelled(runId))) {
+          throw new RunCancelledError(runId);
+        }
         await emitEvent({
           runId,
           workflowId,
@@ -775,14 +1026,21 @@ async function executeRunBody(
       });
       continue;
     }
-    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline, secrets, workflowId);
+    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline, secrets, workflowId, cancellation);
     if (outcome !== 'done' && outcome !== 'skipped') return outcome;
   }
 
-  await pool.query(
-    `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`,
+  const { rows: frows } = await pool.query(
+    `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1 AND status = 'running' RETURNING id`,
     [runId],
   );
+  if (frows.length === 0) {
+    const { rows: srows } = await pool.query(
+      `SELECT status FROM workflow_runs WHERE id = $1`,
+      [runId],
+    );
+    if (srows[0]?.status === 'cancelled') return { kind: 'cancelled' };
+  }
   return { kind: 'completed' };
 }
 
@@ -799,11 +1057,14 @@ async function executeOneStep(
   step: StepDefinition,
   ledgerIndex: number,
   outputs: Map<string, unknown>,
-  isBranch = false,
-  runDeadline?: number,
-  secrets: Map<string, string> = new Map(),
-  workflowId = '',
+  isBranch: boolean,
+  runDeadline: number | undefined,
+  secrets: Map<string, string>,
+  workflowId: string,
+  cancellation: Cancellation,
 ): Promise<'done' | 'skipped' | RunOutcome> {
+  if (cancellation.cancelled()) throw new RunCancelledError(runId);
+  await throwIfRunCancelled(runId);
   const stepStarted = Date.now();
   const eventBase = {
     runId,
@@ -843,7 +1104,7 @@ async function executeOneStep(
              error = NULL,
              started_at = now(),
              finished_at = now()
-         WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')
             OR step_executions.step_id <> EXCLUDED.step_id`,
       [runId, step.id, ledgerIndex, JSON.stringify(step.config ?? {})],
     );
@@ -860,8 +1121,12 @@ async function executeOneStep(
   if (step.type === 'wait') {
     let outcome: RunOutcome | null;
     try {
-      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, deadline, deadlineLabel, isBranch);
+      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, deadline, deadlineLabel, isBranch, cancellation);
     } catch (err) {
+      if (err instanceof RunCancelledError) throw err;
+      if (err instanceof StepTimeoutError && (await isRunCancelled(runId))) {
+        throw new RunCancelledError(runId);
+      }
       await emitEvent({
         ...eventBase,
         type: err instanceof StepTimeoutError ? 'step_timeout' : 'step_failed',
@@ -889,7 +1154,19 @@ async function executeOneStep(
   // from a local counter, so a worker that crashes mid-backoff and resumes
   // still honors the same attempt budget: the ledger is the source of
   // truth, not memory.
+  let lastStepExecId: string | null = null;
   for (;;) {
+    if (cancellation.cancelled() || (await isRunCancelled(runId))) {
+      if (lastStepExecId !== null) {
+        await pool.query(
+          `UPDATE step_executions
+           SET status = 'cancelled', error = 'run cancelled', finished_at = now()
+           WHERE id = $1 AND status IN ('running', 'failed')`,
+          [lastStepExecId],
+        );
+      }
+      throw new RunCancelledError(runId);
+    }
     const { rows: srows } = await pool.query(
       `INSERT INTO step_executions (run_id, step_id, step_index, input)
        VALUES ($1, $2, $3, $4)
@@ -902,15 +1179,19 @@ async function executeOneStep(
              error = NULL,
              started_at = now(),
              finished_at = NULL
-         WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')
             OR step_executions.step_id <> EXCLUDED.step_id
        RETURNING id, attempt`,
       [runId, step.id, ledgerIndex, JSON.stringify(step.config ?? {})],
     );
     if (srows.length === 0) {
-      return 'done'; // Already succeeded or skipped. Never re-fire a completed step.
+      // Already succeeded or skipped: never re-fire a completed step. A
+      // cancelled receipt also lands here, and that is not done, it is stop.
+      await throwIfRunCancelled(runId);
+      return 'done';
     }
     const stepExecId = srows[0].id as string;
+    lastStepExecId = stepExecId;
     const attempt = srows[0].attempt as number;
     // Out of time before this attempt starts: the step fails as a timeout,
     // with no further tries and no backoff sleep.
@@ -924,7 +1205,7 @@ async function executeOneStep(
       );
       if (!isBranch) {
         await pool.query(
-          `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+          `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
           [runId],
         );
       }
@@ -941,22 +1222,39 @@ async function executeOneStep(
         ...step,
         config: interpolateValue(step.config, secrets) as Record<string, unknown>,
       };
-      const output = await runStep(runId, ledgerIndex, execStep, deadline);
+      const output = await runStep(runId, ledgerIndex, execStep, deadline, cancellation);
       // Scrub the output before recording it: an endpoint that echoes a
       // header or a query param back would otherwise leak the secret value
       // into the ledger. The in-memory output is scrubbed too, so later
       // steps and conditions only ever see the redacted form.
       const scrubbedOutput = scrubValue(output, secrets);
-      await pool.query(
+      const { rowCount: doneCount } = await pool.query(
         `UPDATE step_executions
          SET status = 'succeeded', output = $2, finished_at = now()
-         WHERE id = $1`,
+         WHERE id = $1 AND status = 'running'`,
         [stepExecId, JSON.stringify(scrubbedOutput)],
       );
+      if ((doneCount ?? 0) === 0) {
+        await throwIfRunCancelled(runId);
+        throw new Error(`step "${step.id}" receipt changed while it ran`);
+      }
       outputs.set(step.id, scrubbedOutput);
       await emitEvent({ ...eventBase, type: 'step_succeeded', durationMs: Date.now() - stepStarted });
       return 'done';
     } catch (err) {
+      if (
+        err instanceof RunCancelledError ||
+        cancellation.cancelled() ||
+        (err instanceof StepTimeoutError && (await isRunCancelled(runId)))
+      ) {
+        await pool.query(
+          `UPDATE step_executions
+           SET status = 'cancelled', error = 'run cancelled', finished_at = now()
+           WHERE id = $1 AND status IN ('running', 'failed')`,
+          [stepExecId],
+        );
+        throw new RunCancelledError(runId);
+      }
       // Scrub the error too: a failing URL can carry a secret in a query
       // param, and the message must never reach the ledger or a log raw.
       const message = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
@@ -967,7 +1265,7 @@ async function executeOneStep(
       await pool.query(
         `UPDATE step_executions
          SET status = 'failed', error = $2, finished_at = now()
-         WHERE id = $1`,
+         WHERE id = $1 AND status = 'running'`,
         [
           stepExecId,
           giveUp
@@ -984,7 +1282,7 @@ async function executeOneStep(
         // failed join, leaving the parallel step stuck at 'running'.
         if (!isBranch) {
           await pool.query(
-            `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+            `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
             [runId],
           );
         }
@@ -1012,14 +1310,24 @@ async function executeOneStep(
         );
         if (!isBranch) {
           await pool.query(
-            `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+            `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
             [runId],
           );
         }
         await emitEvent({ ...eventBase, type: 'step_timeout', durationMs: Date.now() - stepStarted, error: message });
         throw new StepTimeoutError(message);
       }
-      await sleep(delay);
+      try {
+        await sleepUnlessCancelled(delay, runId, cancellation);
+      } catch (err) {
+        await pool.query(
+          `UPDATE step_executions
+           SET status = 'cancelled', error = 'run cancelled', finished_at = now()
+           WHERE id = $1 AND status IN ('running', 'failed')`,
+          [stepExecId],
+        );
+        throw err;
+      }
     }
   }
 }
@@ -1076,8 +1384,11 @@ async function runParallelStep(
   stepIndex: number,
   step: StepDefinition,
   outputs: Map<string, unknown>,
-  runDeadline?: number,
+  runDeadline: number | undefined,
+  cancellation: Cancellation,
 ): Promise<RunOutcome | null> {
+  if (cancellation.cancelled()) throw new RunCancelledError(runId);
+  await throwIfRunCancelled(runId);
   const branches = (step.config as unknown as ParallelConfig).branches;
   const { rows: jrows } = await pool.query(
     `SELECT branch_count, succeeded_count, failed_count, status FROM parallel_joins
@@ -1093,11 +1404,11 @@ async function runParallelStep(
     await pool.query(
       `UPDATE step_executions
        SET status = 'failed', error = $2, finished_at = now()
-       WHERE run_id = $1 AND step_index = $3`,
+       WHERE run_id = $1 AND step_index = $3 AND status = 'running'`,
       [runId, message, stepIndex],
     );
     await pool.query(
-      `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+      `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
       [runId],
     );
     throw new StepTimeoutError(message);
@@ -1127,6 +1438,13 @@ async function runParallelStep(
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      const { rows: rrows } = await client.query(
+        `SELECT status FROM workflow_runs WHERE id = $1 FOR UPDATE`,
+        [runId],
+      );
+      if (rrows[0]?.status === 'cancelled') {
+        throw new RunCancelledError(runId);
+      }
       await client.query(
         `INSERT INTO step_executions (run_id, step_id, step_index, input, status, started_at)
          VALUES ($1, $2, $3, $4, 'running', now())
@@ -1139,7 +1457,7 @@ async function runParallelStep(
                error = NULL,
                started_at = now(),
                finished_at = NULL
-           WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+           WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')
               OR step_executions.step_id <> EXCLUDED.step_id`,
         [runId, step.id, stepIndex, JSON.stringify(step.config ?? {})],
       );
@@ -1176,6 +1494,7 @@ async function runParallelStep(
     return { kind: 'waiting', resumeAt };
   }
   const join = jrows[0];
+  if (join.status === 'cancelled') throw new RunCancelledError(runId);
   if (join.status === 'waiting') {
     const resumeAt = new Date(Date.now() + JOIN_POLL_SECONDS * 1000);
     await requeueJobForRun(runId, resumeAt);
@@ -1189,7 +1508,7 @@ async function runParallelStep(
     await pool.query(
       `UPDATE step_executions
        SET status = 'succeeded', output = $2, finished_at = now()
-       WHERE run_id = $1 AND step_index = $3`,
+       WHERE run_id = $1 AND step_index = $3 AND status = 'running'`,
       [runId, JSON.stringify(output), stepIndex],
     );
     outputs.set(step.id, output);
@@ -1198,11 +1517,11 @@ async function runParallelStep(
   await pool.query(
     `UPDATE step_executions
      SET status = 'failed', error = $2, finished_at = now()
-     WHERE run_id = $1 AND step_index = $3`,
+     WHERE run_id = $1 AND step_index = $3 AND status = 'running'`,
     [runId, `parallel step "${step.id}": a branch failed`, stepIndex],
   );
   await pool.query(
-    `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+    `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
     [runId],
   );
   throw new Error(`step "${step.id}" failed: a parallel branch failed`);
@@ -1240,14 +1559,16 @@ export async function executeBranch(opts: {
   }
   // The run deadline bounds branch steps too: load it from the run row.
   const { rows: drows } = await pool.query(
-    `SELECT deadline_at, workflow_id FROM workflow_runs WHERE id = $1`,
+    `SELECT deadline_at, workflow_id, status FROM workflow_runs WHERE id = $1`,
     [runId],
   );
+  if (drows[0]?.status === 'cancelled') return { kind: 'cancelled' };
   const runDeadline =
     drows[0]?.deadline_at === null || drows[0]?.deadline_at === undefined
       ? undefined
       : new Date(drows[0].deadline_at as string).getTime();
   const workflowId = drows[0]?.workflow_id as string;
+  const cancellation = startCancellationWatcher(runId);
   try {
     // Branch steps get the same secrets as main steps, loaded from the run.
     // Inside the try: a decrypt failure (for example a worker still on the
@@ -1264,15 +1585,26 @@ export async function executeBranch(opts: {
         runDeadline,
         secrets,
         workflowId,
+        cancellation,
       );
-      if (outcome !== 'done' && outcome !== 'skipped') return outcome;
+      if (outcome !== 'done' && outcome !== 'skipped') {
+        return cancellation.cancelled() ? { kind: 'cancelled' } : outcome;
+      }
     }
+    if (cancellation.cancelled()) return { kind: 'cancelled' };
     await recordBranchOutcome(runId, stepIndex, true);
     return { kind: 'completed' };
   } catch (err) {
+    // A cancelled branch does not count into the join: the join is already
+    // cancelled, and counting it as failed would rewrite that record.
+    if (err instanceof RunCancelledError || cancellation.cancelled()) {
+      return { kind: 'cancelled' };
+    }
     const message = err instanceof Error ? err.message : String(err);
     await recordBranchOutcome(runId, stepIndex, false);
     throw new Error(`branch ${branchIndex} of "${opts.stepId}" failed: ${message}`);
+  } finally {
+    cancellation.stop();
   }
 }
 
@@ -1307,7 +1639,7 @@ async function recordBranchOutcome(
          WHEN status = 'waiting' AND succeeded_count + $3 + failed_count = branch_count THEN now()
          ELSE finished_at
        END
-     WHERE run_id = $1 AND step_index = $2
+     WHERE run_id = $1 AND step_index = $2 AND status <> 'cancelled'
      RETURNING status`,
     [runId, stepIndex, ok ? 1 : 0, ok ? 0 : 1],
   );
@@ -1344,9 +1676,10 @@ async function runWaitStep(
   stepIndex: number,
   step: StepDefinition,
   outputs: Map<string, unknown>,
-  deadline?: number,
-  deadlineLabel?: string,
-  isBranch = false,
+  deadline: number | undefined,
+  deadlineLabel: string | undefined,
+  isBranch: boolean,
+  cancellation: Cancellation,
 ): Promise<RunOutcome | null> {
   const seconds = (step.config as unknown as WaitConfig).seconds;
   const resumeAt = new Date(Date.now() + seconds * 1000);
@@ -1381,14 +1714,14 @@ async function runWaitStep(
              input = EXCLUDED.input,
              error = EXCLUDED.error,
              finished_at = now()
-         WHERE step_executions.status NOT IN ('succeeded', 'skipped')`,
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')`,
       [runId, step.id, stepIndex, JSON.stringify(step.config ?? {}), message],
     );
     // A main wait timing out fails the run; a branch wait only fails the
     // branch, and the join barrier fails the run when the parent polls it.
     if (!isBranch) {
       await pool.query(
-        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1`,
+        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
         [runId],
       );
     }
@@ -1402,8 +1735,9 @@ async function runWaitStep(
     [runId],
   );
   if (jrows.length === 0) {
-    // No live job: sleep in-process, then record the step succeeded.
-    await sleep(seconds * 1000);
+    // No live job: sleep in-process, then record the step succeeded. The
+    // sleep still aborts on cancel, so the caller is not held hostage.
+    await sleepUnlessCancelled(seconds * 1000, runId, cancellation);
     await pool.query(
       `INSERT INTO step_executions (run_id, step_id, step_index, input, status, output, started_at, finished_at)
        VALUES ($1, $2, $3, $4, 'succeeded', $5, now(), now())
@@ -1415,7 +1749,7 @@ async function runWaitStep(
              error = NULL,
              started_at = now(),
              finished_at = now()
-         WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')
             OR step_executions.step_id <> EXCLUDED.step_id`,
       [runId, step.id, stepIndex, JSON.stringify(step.config ?? {}), JSON.stringify(output)],
     );
@@ -1426,6 +1760,13 @@ async function runWaitStep(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const { rows: rrows } = await client.query(
+      `SELECT status FROM workflow_runs WHERE id = $1 FOR UPDATE`,
+      [runId],
+    );
+    if (rrows[0]?.status === 'cancelled') {
+      throw new RunCancelledError(runId);
+    }
     const { rows: srows } = await client.query(
       `INSERT INTO step_executions (run_id, step_id, step_index, input, status, output, started_at, finished_at)
        VALUES ($1, $2, $3, $4, 'succeeded', $5, now(), now())
@@ -1437,7 +1778,7 @@ async function runWaitStep(
              error = NULL,
              started_at = now(),
              finished_at = now()
-         WHERE step_executions.status NOT IN ('succeeded', 'skipped')
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')
             OR step_executions.step_id <> EXCLUDED.step_id
        RETURNING id`,
       [runId, step.id, stepIndex, JSON.stringify(step.config ?? {}), JSON.stringify(output)],
@@ -1462,7 +1803,8 @@ async function runStep(
   runId: string,
   stepIndex: number,
   step: StepDefinition,
-  abortAt?: number,
+  abortAt: number | undefined,
+  cancellation: Cancellation,
 ): Promise<unknown> {
   switch (step.type) {
     case 'http_request':
@@ -1472,6 +1814,7 @@ async function runStep(
         step.id,
         (step.config ?? {}) as unknown as HttpRequestConfig,
         abortAt,
+        cancellation,
       );
     default:
       // Unreachable: validateDefinition rejects unknown types first.
@@ -1485,7 +1828,8 @@ async function runHttpRequest(
   stepIndex: number,
   stepId: string,
   config: HttpRequestConfig,
-  abortAt?: number,
+  abortAt: number | undefined,
+  cancellation: Cancellation,
 ): Promise<unknown> {
   const url = config.url;
   if (!url || typeof url !== 'string') {
@@ -1516,14 +1860,18 @@ async function runHttpRequest(
 
   const started = Date.now();
   let res: Response;
-  // The fetch aborts at the earlier of its own per-attempt timeout and the
-  // step/run deadline (when one is set), so a hung request cannot outlive
-  // its budget. Which abort fired is told apart below by the clock.
+  // The fetch aborts at the earliest of its own per-attempt timeout, the
+  // step/run deadline (when one is set), and a run cancellation, so a hung
+  // or cancelled request cannot outlive its budget. Which abort fired is
+  // told apart below: cancellation by its signal, deadline by the clock.
   const fetchSignal = AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const signal =
-    abortAt !== undefined
-      ? AbortSignal.any([fetchSignal, AbortSignal.timeout(Math.max(0, abortAt - Date.now()))])
-      : fetchSignal;
+  const signal = AbortSignal.any([
+    fetchSignal,
+    cancellation.signal,
+    ...(abortAt !== undefined
+      ? [AbortSignal.timeout(Math.max(0, abortAt - Date.now()))]
+      : []),
+  ]);
   try {
     res = await fetch(url, {
       method,
@@ -1532,6 +1880,7 @@ async function runHttpRequest(
       signal,
     });
   } catch (err) {
+    if (cancellation.cancelled()) throw new RunCancelledError(runId);
     // An abort at (or just past) the deadline is a timeout, not a network
     // error: it is never retried and it is reported as a timeout. Note the
     // reason is a TimeoutError, not an AbortError, when the abort came from
@@ -1555,7 +1904,13 @@ async function runHttpRequest(
     );
   }
 
-  const text = await res.text();
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (err) {
+    if (cancellation.cancelled()) throw new RunCancelledError(runId);
+    throw err;
+  }
   const truncated = text.length > MAX_BODY_CHARS;
   const respHeaders: Record<string, string> = {};
   res.headers.forEach((value, key) => {

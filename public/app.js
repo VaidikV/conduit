@@ -177,6 +177,19 @@ async function saveSecret() {
   }
 }
 
+async function cancelRun(runId, btn) {
+  if (!confirm('Cancel this run? Steps that already finished stay finished.')) return;
+  btn.disabled = true;
+  try {
+    await api(`/runs/${runId}/cancel`, { method: 'POST', body: '{}' });
+    await refreshRuns();
+    if (state.selectedRun === runId) await refreshRunDetail();
+  } catch (err) {
+    alert(err.message);
+    btn.disabled = false;
+  }
+}
+
 async function refreshRuns() {
   if (!state.selectedWf) return;
   const runs = await api(`/workflows/${state.selectedWf}/runs`);
@@ -190,14 +203,24 @@ async function refreshRuns() {
     .map(
       (r) => `<div class="row ${state.selectedRun === r.id ? 'selected' : ''}" data-run="${esc(r.id)}">
         <div class="grow">
-          <div class="sub">${esc(r.trigger)} &middot; ${fmtTime(r.started_at)}${r.deadline_at ? ' &middot; deadline ' + fmtTime(r.deadline_at) : ''}</div>
+          <div class="sub">${esc(r.trigger)} &middot; <span class="keep">${fmtTimeShort(r.started_at)}</span>${r.deadline_at ? ' &middot; deadline <span class="keep">' + fmtTimeShort(r.deadline_at) + '</span>' : ''}</div>
         </div>
-        ${pill(r.status)}
+        ${r.status === 'running' ? pill(r.status) : ''}
+        <span class="cancel-slot">${r.status === 'running' ? `<button class="ghost danger cancelBtn" data-run="${esc(r.id)}">Cancel</button>` : pill(r.status)}</span>
       </div>`,
     )
     .join('');
   el.querySelectorAll('.row').forEach((row) => {
-    row.addEventListener('click', () => selectRun(row.dataset.run));
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('.cancelBtn')) return;
+      selectRun(row.dataset.run);
+    });
+  });
+  el.querySelectorAll('.cancelBtn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      cancelRun(btn.dataset.run, btn);
+    });
   });
 }
 
@@ -211,12 +234,16 @@ async function selectRun(runId) {
 async function refreshRunDetail() {
   if (!state.selectedRun) return;
   const run = await api(`/runs/${state.selectedRun}`);
-  $('detailTitle').textContent = `Run ${run.status}`;
+  $('detailTitle').innerHTML = `Run ${pill(run.status)}`;
+  $('cancelSlot').innerHTML =
+    run.status === 'running'
+      ? `<button class="ghost danger" id="cancelRunBtn">Cancel run</button>`
+      : '';
   const steps = run.steps ?? [];
   $('runDetail').innerHTML =
-    steps.length === 0
+    (steps.length === 0
       ? '<p class="empty">No steps yet.</p>'
-      : `<table>
+      : `<div class="table-wrap"><table>
         <tr><th>Step</th><th>Status</th><th>Try</th><th>Detail</th></tr>
         ${steps
           .map(
@@ -230,7 +257,11 @@ async function refreshRunDetail() {
             </tr>`,
           )
           .join('')}
-      </table>`;
+      </table></div>`);
+  const cancelBtn = $('cancelRunBtn');
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', () => cancelRun(run.id, cancelBtn));
+  }
   return run.status;
 }
 
@@ -379,25 +410,27 @@ async function refreshDead(force = false) {
 async function refreshMetrics() {
   const metrics = await api('/metrics');
   const el = $('metricsList');
-  const fmtMs = (ms) => (ms === null || ms === undefined ? '-' : `${ms}ms`);
+  const fmtMs = (ms) =>
+    ms === null || ms === undefined ? '-' : ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
   const rows = metrics.workflows.filter((w) => w.runs > 0);
   el.innerHTML =
     rows.length === 0
       ? '<p class="empty">No runs yet.</p>'
-      : `<table>
-        <tr><th>Workflow</th><th>Runs</th><th>Failed</th><th>Avg</th><th>p95</th></tr>
+      : `<div class="table-wrap"><table class="metrics-table">
+        <tr><th>Workflow</th><th>Runs</th><th>Failed</th><th>Cancelled</th><th class="col-avg">Avg</th><th>p95</th></tr>
         ${rows
           .map(
             (w) => `<tr>
               <td>${esc(w.workflowName)}</td>
               <td>${esc(w.runs)}</td>
-              <td>${esc(w.failed)} (${Math.round(w.failureRate * 100)}%)</td>
-              <td>${fmtMs(w.avgDurationMs)}</td>
+              <td class="col-failed">${esc(w.failed)} (${Math.round(w.failureRate * 100)}%)</td>
+              <td>${esc(w.cancelled ?? 0)}</td>
+              <td class="col-avg">${fmtMs(w.avgDurationMs)}</td>
               <td>${fmtMs(w.p95DurationMs)}</td>
             </tr>`,
           )
           .join('')}
-      </table>`;
+      </table></div>`;
 }
 
 async function createWorkflow() {

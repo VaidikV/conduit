@@ -101,6 +101,15 @@ async function drain(): Promise<void> {
           );
           continue;
         }
+        if (outcome?.kind === 'cancelled') {
+          // The run was cancelled: the cancel transaction already flipped
+          // this job to cancelled, so finishJob usually matches nothing.
+          // It still runs for the pickup-after-cancel case, where this
+          // worker claimed a job whose run was already cancelled.
+          await finishJob(job.id, 'cancelled', workerId);
+          console.log(`[${workerId}] job ${job.id} cancelled`);
+          continue;
+        }
         if (await finishJob(job.id, 'succeeded', workerId)) {
           console.log(`[${workerId}] job ${job.id} succeeded`);
         } else {

@@ -1,4 +1,4 @@
-import pool from './db.js';
+import pool, { retryOnDeadlock } from './db.js';
 
 /**
  * Lease heartbeats (phase 2, decision 3).
@@ -218,7 +218,7 @@ export async function renewLease(jobId: string, workerId: string): Promise<boole
  */
 export async function finishJob(
   id: string,
-  status: 'succeeded' | 'failed',
+  status: 'succeeded' | 'failed' | 'cancelled',
   workerId: string,
 ): Promise<boolean> {
   const { rows } = await pool.query(
@@ -238,7 +238,7 @@ export async function finishJob(
 
 export type ReplayResult =
   | { ok: true; jobId: string; queue: string }
-  | { ok: false; reason: 'not_found' | 'not_dead' };
+  | { ok: false; reason: 'not_found' | 'not_dead' | 'run_cancelled' };
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -272,9 +272,39 @@ export function payloadRunId(payload: unknown): string | null {
  * is a new death.
  */
 export async function replayDeadJob(jobId: string): Promise<ReplayResult> {
+  return retryOnDeadlock(() => replayDeadJobOnce(jobId));
+}
+
+async function replayDeadJobOnce(jobId: string): Promise<ReplayResult> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const { rows: existing } = await client.query(
+      `SELECT status, payload FROM jobs WHERE id = $1 FOR UPDATE`,
+      [jobId],
+    );
+    if (existing.length === 0) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'not_found' };
+    }
+    if (existing[0].status !== 'dead') {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'not_dead' };
+    }
+    const existingRunId = payloadRunId(existing[0].payload);
+    if (existingRunId !== null) {
+      // Lock the run row: a cancel racing this replay either commits
+      // first (seen here as cancelled, replay refused) or waits for this
+      // transaction, so a job can never be queued for a cancelled run.
+      const { rows: rrows } = await client.query(
+        `SELECT status FROM workflow_runs WHERE id = $1 FOR UPDATE`,
+        [existingRunId],
+      );
+      if (rrows[0]?.status === 'cancelled') {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'run_cancelled' };
+      }
+    }
     const { rows } = await client.query(
       `UPDATE jobs
        SET status = 'queued',
@@ -292,10 +322,7 @@ export async function replayDeadJob(jobId: string): Promise<ReplayResult> {
     );
     if (rows.length === 0) {
       await client.query('ROLLBACK');
-      const { rows: exists } = await client.query(`SELECT 1 FROM jobs WHERE id = $1`, [
-        jobId,
-      ]);
-      return { ok: false, reason: exists.length === 0 ? 'not_found' : 'not_dead' };
+      return { ok: false, reason: 'not_dead' };
     }
     const job = rows[0];
     const runId = payloadRunId(job.payload);
@@ -307,7 +334,7 @@ export async function replayDeadJob(jobId: string): Promise<ReplayResult> {
       );
       await client.query(
         `UPDATE step_executions SET attempt = 0
-         WHERE run_id = $1 AND status <> 'succeeded'`,
+         WHERE run_id = $1 AND status NOT IN ('succeeded', 'cancelled')`,
         [runId],
       );
     }
@@ -370,12 +397,22 @@ export async function replayDeadJobs(
   limit: number,
   workflowId: string | null = null,
 ): Promise<BatchReplayResult> {
+  return retryOnDeadlock(() => replayDeadJobsOnce(limit, workflowId));
+}
+
+async function replayDeadJobsOnce(
+  limit: number,
+  workflowId: string | null = null,
+): Promise<BatchReplayResult> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { rows: picked } = await client.query(
-      `SELECT j.id FROM jobs j
+    const { rows: pickedAll } = await client.query(
+      `SELECT j.id, j.payload FROM jobs j
        WHERE j.status = 'dead'
+         AND coalesce(lower(j.payload->>'runId'), '') NOT IN (
+           SELECT r.id::text FROM workflow_runs r WHERE r.status = 'cancelled'
+         )
          AND ($2::uuid IS NULL OR lower(j.payload->>'runId') IN (
            SELECT r.id::text FROM workflow_runs r WHERE r.workflow_id = $2::uuid
          ))
@@ -384,6 +421,33 @@ export async function replayDeadJobs(
        FOR UPDATE OF j SKIP LOCKED`,
       [limit, workflowId],
     );
+    // Lock every picked job's run row before deciding (see single
+    // replay): the pick's cancelled-run exclusion is a snapshot, and a
+    // cancel committing after it must not leave a queued job behind.
+    // Jobs whose run was cancelled in that window stay dead; the
+    // remaining count below already excludes cancelled runs, so the
+    // drain still terminates on its own pile.
+    const pickedRunIds = [
+      ...new Set(
+        pickedAll
+          .map((r) => payloadRunId(r.payload))
+          .filter((id): id is string => id !== null),
+      ),
+    ];
+    const cancelledRunIds = new Set<string>();
+    if (pickedRunIds.length > 0) {
+      const { rows: locked } = await client.query(
+        `SELECT id, status FROM workflow_runs WHERE id = ANY($1::uuid[]) FOR UPDATE`,
+        [pickedRunIds],
+      );
+      for (const r of locked) {
+        if (r.status === 'cancelled') cancelledRunIds.add((r.id as string).toLowerCase());
+      }
+    }
+    const picked = pickedAll.filter((r) => {
+      const rid = payloadRunId(r.payload);
+      return rid === null || !cancelledRunIds.has(rid.toLowerCase());
+    });
     const pickedIds = picked.map((r) => r.id as string);
     const { rows } =
       pickedIds.length === 0
@@ -418,13 +482,16 @@ export async function replayDeadJobs(
       );
       await client.query(
         `UPDATE step_executions SET attempt = 0
-         WHERE run_id = ANY($1::uuid[]) AND status <> 'succeeded'`,
+         WHERE run_id = ANY($1::uuid[]) AND status NOT IN ('succeeded', 'cancelled')`,
         [runIds],
       );
     }
     const { rows: rem } = await client.query(
       `SELECT COUNT(*) AS n FROM jobs j
        WHERE j.status = 'dead'
+         AND coalesce(lower(j.payload->>'runId'), '') NOT IN (
+           SELECT r.id::text FROM workflow_runs r WHERE r.status = 'cancelled'
+         )
          AND ($1::uuid IS NULL OR lower(j.payload->>'runId') IN (
            SELECT r.id::text FROM workflow_runs r WHERE r.workflow_id = $1::uuid
          ))`,
