@@ -67,8 +67,10 @@
     display: flex;
     align-items: center;
     gap: 10px;
+    margin: 0 -8px;
     padding: 10px 8px;
     border-top: 1px solid var(--border);
+    border-radius: 10px;
     cursor: pointer;
   }
   .row:first-of-type { border-top: none; }
@@ -92,7 +94,7 @@
     white-space: nowrap;
   }
   button:disabled { opacity: 0.5; cursor: default; }
-  button.ghost { background: #f5f5f7; color: var(--accent); border: 1px solid var(--border); }
+  button.ghost { background: #fff; color: var(--accent); border: 1px solid var(--border); }
   button.ghost.danger { color: var(--red); background: #fde8e9; border-color: #f3c2c6; }
   .pill {
     font-size: 12px;
@@ -111,6 +113,9 @@
   .cancel-slot button { width: 100%; }
   .detail-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
   .detail-head h2 { margin: 0; display: flex; align-items: center; gap: 8px; }
+  .steps-table td { vertical-align: middle; }
+  #runDetail > .sub { color: var(--muted); font-size: 13px; margin: 0 0 8px; }
+  #runDetail > details { margin-bottom: 8px; }
   td:first-child { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .col-failed { white-space: nowrap; }
   select.dead-filter {
@@ -148,7 +153,17 @@
   tr:first-child td { border-top: none; }
   th { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
   details { margin-top: 4px; }
-  details summary { cursor: pointer; color: var(--accent); font-size: 13px; min-height: 44px; display: flex; align-items: center; margin: -11px 0; }
+  details summary { cursor: pointer; color: var(--accent); font-size: 13px; font-weight: 500; min-height: 44px; display: flex; align-items: center; gap: 4px; margin: -11px 0; list-style: none; }
+  details summary::-webkit-details-marker { display: none; }
+  details summary::after { content: "\203A"; font-size: 16px; line-height: 1; transition: transform 0.15s; }
+  details[open] summary::after { transform: rotate(90deg); }
+  #runDetail > details summary { margin: 0; }
+  button.linklike {
+    background: none; border: none; color: var(--accent);
+    font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+    padding: 0 4px; margin: -14px 0; min-height: 44px;
+    display: inline-flex; align-items: center; cursor: pointer;
+  }
   details pre {
     background: #f5f5f7;
     border-radius: 8px;
@@ -174,6 +189,15 @@
     .metrics-table th:nth-child(4) { width: 26%; }
     .metrics-table th:nth-child(6) { width: 18%; }
     .col-avg { display: none; }
+    .pill { font-size: 11px; padding: 2px 6px; }
+    .cancel-slot { width: 72px; }
+    #runList .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .steps-table { table-layout: fixed; }
+    .steps-table th:nth-child(1) { width: 24%; }
+    .steps-table th:nth-child(2) { width: 30%; }
+    .steps-table th:nth-child(3) { width: 12%; }
+    .steps-table th:nth-child(4) { width: 34%; }
+    .steps-table td { overflow-wrap: anywhere; }
   }
 </style>
 </head>
@@ -217,7 +241,7 @@
     <section class="card" id="detailCard" hidden>
       <div class="detail-head">
         <h2 id="detailTitle">Run</h2>
-        <span id="cancelSlot"></span>
+        <span id="actionSlot"></span>
       </div>
       <div id="runDetail"></div>
     </section>

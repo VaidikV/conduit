@@ -71,9 +71,9 @@ export async function tryScheduleTick(wf: CronWorkflow): Promise<boolean> {
       { workflowId: wf.id, workflowName: wf.name, trigger: 'cron' },
       client,
     );
+    // scheduleRun rang the bell inside this transaction; Postgres
+    // delivers it on commit.
     await client.query('COMMIT');
-    // Bell only after the commit: the run and job are durable now.
-    await pool.query(`SELECT pg_notify('jobs', $1)`, ['default']);
     console.log(
       `[scheduler] run ${runId} (job ${jobId}) for "${wf.name}", next run at ${next.toISOString()}`,
     );

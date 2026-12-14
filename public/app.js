@@ -5,7 +5,18 @@ const esc = (s) =>
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]));
 
-const state = { workflows: [], selectedWf: null, runs: [], selectedRun: null, replayingAll: false, deadWf: '' };
+const state = {
+  workflows: [], selectedWf: null, runs: [], selectedRun: null,
+  replayingAll: false, deadWf: '',
+  // Run ids with a cancel or re-run request in flight. The 5s tick
+  // rebuilds the list and detail, so disabling only the clicked button
+  // would hand back a fresh enabled one mid-request, and the list and
+  // detail buttons for the same run are two surfaces for one action.
+  // Re-run is not idempotent, so the guard lives in state, like
+  // replayingAll, and both surfaces render from it.
+  cancelling: new Set(), rerunning: new Set(),
+  detailKey: null,
+};
 
 const EXAMPLE_DEF = {
   version: 1,
@@ -37,6 +48,12 @@ async function api(path, opts) {
 
 function pill(status) {
   return `<span class="pill ${esc(status)}">${esc(status)}</span>`;
+}
+
+// Trigger kinds read as labels, not raw enum values: rerun is Re-run,
+// matching the button and the detail line.
+function triggerLabel(trigger) {
+  return { manual: 'Manual', cron: 'Cron', webhook: 'Webhook', rerun: 'Re-run' }[trigger] ?? trigger;
 }
 
 function fmtTime(s, timeZone) {
@@ -122,6 +139,7 @@ async function refreshWorkflows() {
 async function selectWorkflow(wfId) {
   state.selectedWf = wfId;
   state.selectedRun = null;
+  state.detailKey = null;
   $('detailCard').hidden = true;
   const wf = state.workflows.find((w) => w.id === wfId);
   $('runsTitle').textContent = wf ? `Runs: ${wf.name}` : 'Runs';
@@ -177,17 +195,70 @@ async function saveSecret() {
   }
 }
 
+// Disable every surface for one run action at once: the list button and
+// the detail button are the same action, and a tick rebuild renders
+// from the in-flight sets in state.
+function setActionDisabled(kind, runId, disabled) {
+  document
+    .querySelectorAll(`.${kind}Btn[data-run="${runId}"]`)
+    .forEach((b) => { b.disabled = disabled; });
+  const detailBtn = $(kind === 'cancel' ? 'cancelRunBtn' : 'rerunRunBtn');
+  if (detailBtn && state.selectedRun === runId) detailBtn.disabled = disabled;
+}
+
 async function cancelRun(runId, btn) {
+  if (state.cancelling.has(runId)) return;
   if (!confirm('Cancel this run? Steps that already finished stay finished.')) return;
-  btn.disabled = true;
+  state.cancelling.add(runId);
+  setActionDisabled('cancel', runId, true);
+  let cancelled = false;
   try {
     await api(`/runs/${runId}/cancel`, { method: 'POST', body: '{}' });
-    await refreshRuns();
-    if (state.selectedRun === runId) await refreshRunDetail();
+    cancelled = true;
   } catch (err) {
     alert(err.message);
-    btn.disabled = false;
+  } finally {
+    state.cancelling.delete(runId);
+    if (!cancelled) setActionDisabled('cancel', runId, false);
   }
+  // Refresh errors are not cancel errors: the run is cancelled either
+  // way, and an alert here would invite a second click for nothing.
+  if (cancelled) {
+    await refreshRuns().catch(() => {});
+    if (state.selectedRun === runId) await refreshRunDetail().catch(() => {});
+  }
+}
+
+async function rerunRun(runId, btn) {
+  if (state.rerunning.has(runId)) return;
+  if (!confirm('Re-run this run? A fresh run starts with the same input, and every step fires again.')) return;
+  state.rerunning.add(runId);
+  setActionDisabled('rerun', runId, true);
+  let created = null;
+  try {
+    created = await api(`/runs/${runId}/rerun`, { method: 'POST', body: '{}' });
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    state.rerunning.delete(runId);
+    if (!created) setActionDisabled('rerun', runId, false);
+  }
+  // Refresh errors are not re-run errors: the fresh run exists either
+  // way, and an alert here would invite a duplicate re-run.
+  if (created) {
+    await refreshRuns().catch(() => {});
+    await selectRun(created.runId).catch(() => {});
+  }
+}
+
+// Pretty JSON for the detail view, capped: a poison huge input or
+// output must not make the page render megabytes. The full value stays
+// on the run, this is display only.
+function cappedJson(value) {
+  const text = JSON.stringify(value, null, 2);
+  return text.length > 20000
+    ? text.slice(0, 20000) + '\n... truncated for display'
+    : text;
 }
 
 async function refreshRuns() {
@@ -203,16 +274,16 @@ async function refreshRuns() {
     .map(
       (r) => `<div class="row ${state.selectedRun === r.id ? 'selected' : ''}" data-run="${esc(r.id)}">
         <div class="grow">
-          <div class="sub">${esc(r.trigger)} &middot; <span class="keep">${fmtTimeShort(r.started_at)}</span>${r.deadline_at ? ' &middot; deadline <span class="keep">' + fmtTimeShort(r.deadline_at) + '</span>' : ''}</div>
+          <div class="sub">${esc(triggerLabel(r.trigger))} &middot; <span class="keep">${fmtTimeShort(r.started_at)}</span>${r.deadline_at ? ' &middot; deadline <span class="keep">' + fmtTimeShort(r.deadline_at) + '</span>' : ''}</div>
         </div>
-        ${r.status === 'running' ? pill(r.status) : ''}
-        <span class="cancel-slot">${r.status === 'running' ? `<button class="ghost danger cancelBtn" data-run="${esc(r.id)}">Cancel</button>` : pill(r.status)}</span>
+        ${pill(r.status)}
+        <span class="cancel-slot">${r.status === 'running' ? `<button class="ghost danger cancelBtn" data-run="${esc(r.id)}"${state.cancelling.has(r.id) ? ' disabled' : ''}>Cancel</button>` : `<button class="ghost rerunBtn" data-run="${esc(r.id)}"${state.rerunning.has(r.id) ? ' disabled' : ''}>Re-run</button>`}</span>
       </div>`,
     )
     .join('');
   el.querySelectorAll('.row').forEach((row) => {
     row.addEventListener('click', (e) => {
-      if (e.target.closest('.cancelBtn')) return;
+      if (e.target.closest('.cancelBtn, .rerunBtn')) return;
       selectRun(row.dataset.run);
     });
   });
@@ -220,6 +291,12 @@ async function refreshRuns() {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       cancelRun(btn.dataset.run, btn);
+    });
+  });
+  el.querySelectorAll('.rerunBtn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      rerunRun(btn.dataset.run, btn);
     });
   });
 }
@@ -233,17 +310,41 @@ async function selectRun(runId) {
 
 async function refreshRunDetail() {
   if (!state.selectedRun) return;
-  const run = await api(`/runs/${state.selectedRun}`);
+  const runId = state.selectedRun;
+  const run = await api(`/runs/${runId}`);
+  // A slower fetch for a previously selected run must not overwrite the
+  // detail (and its action button) for the run now selected.
+  if (state.selectedRun !== runId) return;
+  // The tick rebuilds this card every 5s. When nothing about the run
+  // changed, skip the rebuild: it would close an open Input or Output
+  // and drop any text selection, so a finished run could not be read
+  // at leisure.
+  const detailKey = JSON.stringify(run);
+  if (state.detailKey === detailKey) return run.status;
+  state.detailKey = detailKey;
+  const openKeys = new Set(
+    [...document.querySelectorAll('#runDetail details[open]')].map((d) => d.dataset.dkey),
+  );
   $('detailTitle').innerHTML = `Run ${pill(run.status)}`;
-  $('cancelSlot').innerHTML =
+  $('actionSlot').innerHTML =
     run.status === 'running'
-      ? `<button class="ghost danger" id="cancelRunBtn">Cancel run</button>`
-      : '';
+      ? `<button class="ghost danger" id="cancelRunBtn"${state.cancelling.has(run.id) ? ' disabled' : ''}>Cancel run</button>`
+      : `<button class="ghost" id="rerunRunBtn"${state.rerunning.has(run.id) ? ' disabled' : ''}>Re-run</button>`;
   const steps = run.steps ?? [];
+  const hasInput =
+    run.input !== undefined &&
+    run.input !== null &&
+    !(typeof run.input === 'object' && !Array.isArray(run.input) && Object.keys(run.input).length === 0);
+  const meta =
+    (run.rerun_of ? `<p class="sub">Re-run of <button class="linklike" id="rerunOfLink">${esc(run.rerun_of.slice(0, 8))}</button></p>` : '') +
+    (hasInput
+      ? `<details data-dkey="input"><summary>Input</summary><pre>${esc(cappedJson(run.input))}</pre></details>`
+      : '');
   $('runDetail').innerHTML =
+    meta +
     (steps.length === 0
       ? '<p class="empty">No steps yet.</p>'
-      : `<div class="table-wrap"><table>
+      : `<div class="table-wrap"><table class="steps-table">
         <tr><th>Step</th><th>Status</th><th>Try</th><th>Detail</th></tr>
         ${steps
           .map(
@@ -252,7 +353,7 @@ async function refreshRunDetail() {
               <td>${pill(s.status)}</td>
               <td>${esc(s.attempt)}</td>
               <td>${s.error ? `<span class="error">${esc(s.error)}</span>` : ''}
-                ${s.output ? `<details><summary>output</summary><pre>${esc(JSON.stringify(s.output, null, 2))}</pre></details>` : ''}
+                ${s.output ? `<details data-dkey="output-${esc(s.step_id)}"><summary>Output</summary><pre>${esc(cappedJson(s.output))}</pre></details>` : ''}
               </td>
             </tr>`,
           )
@@ -262,6 +363,17 @@ async function refreshRunDetail() {
   if (cancelBtn) {
     cancelBtn.addEventListener('click', () => cancelRun(run.id, cancelBtn));
   }
+  const rerunBtn = $('rerunRunBtn');
+  if (rerunBtn) {
+    rerunBtn.addEventListener('click', () => rerunRun(run.id, rerunBtn));
+  }
+  const rerunOfLink = $('rerunOfLink');
+  if (rerunOfLink) {
+    rerunOfLink.addEventListener('click', () => selectRun(run.rerun_of));
+  }
+  document.querySelectorAll('#runDetail details').forEach((d) => {
+    if (openKeys.has(d.dataset.dkey)) d.open = true;
+  });
   return run.status;
 }
 

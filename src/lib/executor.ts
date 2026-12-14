@@ -610,8 +610,11 @@ function maxAttemptsFor(step: StepDefinition): number {
  *
  * Pass a client to join the caller's transaction instead (phase 2,
  * decision 6: the scheduler claims the cron tick and schedules the run
- * atomically). The caller then owns COMMIT/ROLLBACK and must ring the bell
- * itself after its own commit.
+ * atomically). The caller then owns COMMIT/ROLLBACK. Either way the bell
+ * is rung inside the transaction: Postgres delivers pg_notify on commit
+ * and discards it on rollback, so no bell for a rolled-back run, and no
+ * post-commit notify that can throw after the run is durable and turn a
+ * created run into a 500 the client retries into a duplicate.
  */
 export async function scheduleRun(
   opts: {
@@ -620,6 +623,8 @@ export async function scheduleRun(
     trigger: string;
     queue?: string;
     input?: unknown;
+    /** The finished run this one copies, when trigger is 'rerun'. */
+    rerunOf?: string;
   },
   client?: PoolClient,
 ): Promise<{ runId: string; jobId: string }> {
@@ -628,9 +633,20 @@ export async function scheduleRun(
   const managed = client === undefined;
   try {
     if (managed) await c.query('BEGIN');
+    // The input is recorded on the run row, not only in the job payload
+    // (phase 4, item 9): jobs are the delivery mechanism and get cleaned
+    // up, the run is the audit log, and a re-run copies its input from
+    // here. Stringified explicitly so an array or scalar input lands as
+    // JSON, not as a Postgres array literal.
     const run = await c.query(
-      `INSERT INTO workflow_runs (workflow_id, trigger) VALUES ($1, $2) RETURNING id`,
-      [opts.workflowId, opts.trigger],
+      `INSERT INTO workflow_runs (workflow_id, trigger, input, rerun_of)
+       VALUES ($1, $2, $3::jsonb, $4) RETURNING id`,
+      [
+        opts.workflowId,
+        opts.trigger,
+        JSON.stringify(opts.input === undefined ? {} : opts.input),
+        opts.rerunOf ?? null,
+      ],
     );
     const runId = run.rows[0].id as string;
     const job = await c.query(
@@ -643,14 +659,13 @@ export async function scheduleRun(
           workflowId: opts.workflowId,
           workflowName: opts.workflowName,
           trigger: opts.trigger,
-          input: opts.input ?? {},
+          input: opts.input === undefined ? {} : opts.input,
         },
       ],
     );
     const jobId = job.rows[0].id as string;
+    await c.query(`SELECT pg_notify('jobs', $1)`, [queue]);
     if (managed) await c.query('COMMIT');
-    // Notify only after the commit: no bell for a run that was rolled back.
-    if (managed) await pool.query(`SELECT pg_notify('jobs', $1)`, [queue]);
     return { runId, jobId };
   } catch (err) {
     if (managed) await c.query('ROLLBACK');
@@ -688,7 +703,7 @@ export async function triggerWorkflow(opts: {
       workflowId: opts.workflowId,
       workflowName: opts.workflowName,
       trigger: 'webhook',
-      input: opts.input ?? {},
+      input: opts.input,
     });
     return { runId, jobId, deduped: false };
   }
@@ -700,7 +715,7 @@ export async function triggerWorkflow(opts: {
         workflowId: opts.workflowId,
         workflowName: opts.workflowName,
         trigger: 'webhook',
-        input: opts.input ?? {},
+        input: opts.input,
       },
       client,
     );
@@ -718,10 +733,97 @@ export async function triggerWorkflow(opts: {
       return { runId: erows[0].run_id as string, jobId: null, deduped: true };
     }
     await client.query('COMMIT');
-    await pool.query(`SELECT pg_notify('jobs', 'default')`);
     return { runId, jobId, deduped: false };
   } catch (err) {
     await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export type RerunResult =
+  | { ok: true; runId: string; jobId: string; workflowId: string; rerunOf: string }
+  | { ok: false; reason: 'not_found' | 'still_running'; status?: string };
+
+/**
+ * Re-run a finished run (phase 4, item 9): a fresh run of the same
+ * workflow with the same input, for the fix-then-retry loop. Replay
+ * (ADR-006) resumes a dead job from its step ledger, so succeeded steps
+ * never re-fire; a re-run is the opposite tool, a brand new run whose
+ * every step fires again, with new idempotency keys (they embed the run
+ * id), because the operator asked for the whole workflow again.
+ *
+ * Only a finished run (succeeded, failed, cancelled) can be re-run.
+ * Re-running a running run would silently duplicate work already in
+ * flight, so that is a 400: cancel it first, or wait. The original row
+ * is locked FOR UPDATE, so a re-run racing a dead-letter replay of the
+ * same run serializes on the lock replay takes: if replay goes first it
+ * flips the run back to running and the re-run is refused. If the
+ * re-run goes first, replay still succeeds afterwards, because the
+ * original is still failed and replay only refuses cancelled runs.
+ * That is two explicit operator actions on two different things, the
+ * fresh run and the original job, and both firing is what asking for
+ * both means, the same as re-running twice. A cancel racing a re-run
+ * of a running run is the same shape: cancel first and the re-run
+ * proceeds from the cancelled run, re-run first and it is refused.
+ *
+ * The input is copied from the original run row (migration 014), not
+ * from a job payload that may already be cleaned up. The definition is
+ * read live at execution like every run, so a re-run after a PATCH uses
+ * the fixed definition: that is the point. A webhook original does not
+ * touch webhook_deliveries: no event id is reused, so dedupe never
+ * blocks a re-run, and a redelivery of the original event still dedupes
+ * to the original run. The new run's trigger is 'rerun' and rerun_of
+ * points at the original, so a chain of hand retries reads as a chain.
+ * Concurrency caps and run deadlines apply to the new run as usual.
+ */
+export async function rerunRun(runId: string): Promise<RerunResult> {
+  return retryOnDeadlock(() => rerunRunOnce(runId));
+}
+
+async function rerunRunOnce(rawRunId: string): Promise<RerunResult> {
+  // UUIDs are case-insensitive on the way in; normalize once so the
+  // response and the stored rerun_of agree byte for byte.
+  const runId = rawRunId.toLowerCase();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT r.status, r.workflow_id, r.input, w.name AS workflow_name
+       FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
+       WHERE r.id = $1 FOR UPDATE OF r`,
+      [runId],
+    );
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'not_found' };
+    }
+    const status = rows[0].status as string;
+    if (status === 'running') {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: 'still_running', status };
+    }
+    const { runId: newRunId, jobId } = await scheduleRun(
+      {
+        workflowId: rows[0].workflow_id as string,
+        workflowName: rows[0].workflow_name as string,
+        trigger: 'rerun',
+        input: rows[0].input,
+        rerunOf: runId,
+      },
+      client,
+    );
+    await client.query('COMMIT');
+    return {
+      ok: true,
+      runId: newRunId,
+      jobId,
+      workflowId: rows[0].workflow_id as string,
+      rerunOf: runId,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
     client.release();

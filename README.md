@@ -22,7 +22,8 @@ A self-hosted workflow automation engine, built from scratch to learn systems en
 - **Crash recovery.** Workers hold 30 second leases with heartbeats. An expired-job reaper returns orphaned jobs to the queue, and a dead-letter queue (`GET /jobs?status=dead`) with replay gives failed jobs a second chance. Set `CONDUIT_DEAD_LETTER_WEBHOOK_URL` and each dead job is also POSTed to your webhook, signed when `CONDUIT_DEAD_LETTER_WEBHOOK_SECRET` is set.
 - **No double runs.** The scheduler claims each cron tick atomically, so two schedulers never fire the same tick twice, and missed ticks do not backfill.
 - **Run cancellation.** `POST /runs/:id/cancel` stops a queued or running run and every job that belongs to it: queued, wait-parked, and parallel branch jobs never start, an in-flight step aborts within about half a second, and steps that already finished keep their receipts. Cancelled is its own terminal state in metrics, never a failure, and dead jobs of a cancelled run cannot be replayed back to life.
-- **A control plane.** The API serves a single-page UI: list workflows, create one, run it, watch steps live, cancel a running run, and replay dead jobs.
+- **Re-run a finished run.** `POST /runs/:id/rerun` starts a fresh run of the same workflow with the same input, recorded on the run row, using the current definition: fix the workflow, then re-run the exact run that failed. Every step fires again with new idempotency keys, unlike dead-letter replay, which resumes the original run from its ledger. The new run points back at the original (`rerun_of`), and a running run cannot be re-run, cancel it first or wait.
+- **A control plane.** The API serves a single-page UI: list workflows, create one, run it, watch steps live, cancel a running run, re-run a finished one, and replay dead jobs.
 
 ![Conduit control plane on phone](docs/screenshots/ui-phone.png)
 
@@ -98,8 +99,9 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `POST /workflows/:id/run` | Start a run, returns `runId` |
 | `POST /workflows/:id/trigger` | Start a webhook-triggered run (bearer secret or HMAC signature, deduped by event id) |
 | `GET /workflows/:id/runs` | Recent runs for a workflow |
-| `GET /runs/:id` | Run plus its step executions |
+| `GET /runs/:id` | Run, with its input and `rerun_of`, plus its step executions |
 | `POST /runs/:id/cancel` | Cancel a queued or running run and all its jobs (already-cancelled is a no-op 200, finished is a 400) |
+| `POST /runs/:id/rerun` | Re-run a finished run: fresh run, same input, current definition (running is a 400) |
 | `GET /jobs?status=dead` | Dead-letter queue (`&workflowId=` narrows to one workflow; rows carry the workflow name and last error) |
 | `POST /jobs/:id/replay` | Replay a dead job with fresh budgets |
 | `POST /jobs/replay?status=dead` | Replay dead jobs in one bounded batch, oldest first (`limit` 1 to 500, default 100; `&workflowId=` narrows to one workflow; response reports how many remain in scope) |

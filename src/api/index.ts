@@ -7,6 +7,7 @@ import pool from '../lib/db.js';
 import { replayDeadJob, replayDeadJobs } from '../lib/queue.js';
 import {
   cancelRun,
+  rerunRun,
   scheduleRun,
   triggerWorkflow,
   validateDefinition,
@@ -103,7 +104,7 @@ function handle(fn: AsyncHandler): express.RequestHandler {
 }
 
 /**
- * The action endpoints (cancel, single and batch replay) take no body and
+ * The action endpoints (cancel, rerun, single and batch replay) take no body and
  * no stray parameters: an ignored field or query key would mean acting on
  * a wider scope than the operator asked for. A non-JSON body is rejected
  * too, since the JSON parser would otherwise silently drop it. Returns an
@@ -305,7 +306,7 @@ app.post('/workflows/:id/run', handle(async (req, res) => {
     workflowId: req.params.id,
     workflowName: rows[0].name as string,
     trigger: 'manual',
-    input: req.body ?? {},
+    input: req.body,
   });
   res.status(202).json({ runId, jobId, workflowId: req.params.id });
 }));
@@ -360,7 +361,7 @@ app.post('/workflows/:id/trigger', handle(async (req, res) => {
     workflowId: req.params.id,
     workflowName: wf.name as string,
     eventId,
-    input: req.body ?? {},
+    input: req.body,
   });
   res.status(result.deduped ? 200 : 202).json({
     runId: result.runId,
@@ -542,7 +543,7 @@ app.get('/metrics', handle(async (req, res) => {
 
 app.get('/workflows/:id/runs', handle(async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at
+    `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at, rerun_of
      FROM workflow_runs WHERE workflow_id = $1 ORDER BY started_at DESC LIMIT 20`,
     [req.params.id],
   );
@@ -589,10 +590,40 @@ app.post('/runs/:id/cancel', handle(async (req, res) => {
     return;
   }
   res.json({
-    id: req.params.id,
+    id: req.params.id.toLowerCase(),
     status: 'cancelled',
     alreadyCancelled: result.alreadyCancelled,
     cancelledJobs: result.cancelledJobIds,
+  });
+}));
+
+// Re-run a finished run (phase 4, item 9): a fresh run of the same
+// workflow with the same input, recorded on the run row since migration
+// 014, using the workflow's current definition. Every step fires again
+// with new idempotency keys; that is what distinguishes a re-run from a
+// dead-letter replay, which resumes the original run from its ledger.
+// A running run is a 400, because re-running it would silently duplicate
+// work in flight: cancel it first, or wait for it to finish.
+app.post('/runs/:id/rerun', handle(async (req, res) => {
+  const bodyError = noBodyError(req, []);
+  if (bodyError) {
+    res.status(400).json({ error: bodyError === 'this endpoint takes no body' ? 'rerun takes no body' : bodyError });
+    return;
+  }
+  const result = await rerunRun(req.params.id);
+  if (!result.ok) {
+    if (result.reason === 'not_found') {
+      res.status(404).json({ error: 'run not found' });
+      return;
+    }
+    res.status(400).json({ error: 'run is still running, cancel it or wait for it to finish before re-running' });
+    return;
+  }
+  res.status(202).json({
+    runId: result.runId,
+    jobId: result.jobId,
+    workflowId: result.workflowId,
+    rerunOf: result.rerunOf,
   });
 }));
 
