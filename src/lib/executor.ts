@@ -9,8 +9,8 @@ import {
   isRetryable,
   retryDelayMs,
 } from './retry.js';
+import { interpolateConfig } from './interpolate.js';
 import {
-  interpolateValue,
   loadSecretsForRun,
   loadSecretsForWorkflow,
   scrubSecrets,
@@ -311,7 +311,11 @@ export interface HttpRequestConfig {
 }
 
 export interface StepCondition {
-  /** Id of an earlier step whose output this condition reads. */
+  /**
+   * Id of an earlier step whose output this condition reads, or "input"
+   * to read the run input. The step id "input" is reserved at creation,
+   * so the two never collide in a new definition.
+   */
   step: string;
   /** Dot-separated path into that step's output, e.g. "bodyJson.ok". */
   path: string;
@@ -345,7 +349,32 @@ const MAX_BODY_CHARS = 32_768;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 /** Throw a human-readable error if the definition is not a valid v1 recipe. */
-export function validateDefinition(def: unknown): asserts def is WorkflowDefinition {
+export const MAX_JSON_DEPTH = 100;
+
+/**
+ * True when a JSON value nests deeper than `max`. Iterative, so checking
+ * a hostile 5000-deep input cannot overflow the stack it protects.
+ * Applied to definitions, run inputs, and step outputs: all three are
+ * walked recursively somewhere (interpolation, scrubbing, stringifying).
+ */
+export function jsonDepthExceeds(value: unknown, max: number): boolean {
+  const stack: Array<[unknown, number]> = [[value, 0]];
+  while (stack.length > 0) {
+    const [v, depth] = stack.pop() as [unknown, number];
+    if (depth > max) return true;
+    if (Array.isArray(v)) {
+      for (const x of v) stack.push([x, depth + 1]);
+    } else if (v !== null && typeof v === 'object') {
+      for (const x of Object.values(v)) stack.push([x, depth + 1]);
+    }
+  }
+  return false;
+}
+
+export function validateDefinition(
+  def: unknown,
+  opts: { allowReservedStepIds?: boolean } = {},
+): asserts def is WorkflowDefinition {
   if (!def || typeof def !== 'object') {
     throw new Error('definition must be an object');
   }
@@ -354,6 +383,12 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
     throw new Error(
       `unsupported definition version: ${JSON.stringify(d.version)} (expected 1)`,
     );
+  }
+  // A definition nested thousands of levels deep would overflow the stack
+  // in interpolation at execution time. Reject it here, where the author
+  // can see the error, with a depth no real workflow approaches.
+  if (jsonDepthExceeds(def, MAX_JSON_DEPTH)) {
+    throw new Error(`definition is nested too deeply (over ${MAX_JSON_DEPTH} levels)`);
   }
   const trigger = d.trigger as Record<string, unknown> | undefined;
   if (trigger?.type !== undefined && !KNOWN_TRIGGER_TYPES.has(String(trigger.type))) {
@@ -425,6 +460,14 @@ export function validateDefinition(def: unknown): asserts def is WorkflowDefinit
   const collectIds = (s: unknown): void => {
     const step = s as Record<string, unknown>;
     if (typeof step?.id === 'string') {
+      // "input" is reserved: conditions read the run input by that name, so
+      // a step with the same id would make every later condition ambiguous
+      // (and a branch step named input would hijack main conditions).
+      // Execution passes allowReservedStepIds so a definition stored before
+      // the reservation keeps running; creation and PATCH reject it.
+      if (step.id === 'input' && !opts.allowReservedStepIds) {
+        throw new Error('step id "input" is reserved for the run input');
+      }
       if (allIds.has(step.id)) {
         throw new Error(`duplicate step id: "${step.id}"`);
       }
@@ -519,9 +562,9 @@ function validateStep(step: StepDefinition, earlierIds: Set<string>): void {
     if (cond.op !== 'exists' && cond.value === undefined) {
       throw new Error(`step "${s.id}": if.value is required for op "${String(cond.op)}"`);
     }
-    if (!earlierIds.has(cond.step as string)) {
+    if (!earlierIds.has(cond.step as string) && cond.step !== 'input') {
       throw new Error(
-        `step "${s.id}": if.step "${String(cond.step)}" must be an earlier step`,
+        `step "${s.id}": if.step "${String(cond.step)}" must be an earlier step or "input"`,
       );
     }
   }
@@ -846,7 +889,16 @@ async function rerunRunOnce(rawRunId: string): Promise<RerunResult> {
 export function resolvePath(obj: unknown, path: string): unknown {
   let cur: unknown = obj;
   for (const seg of path.split('.')) {
-    if (cur === null || typeof cur !== 'object') return undefined;
+    // Own properties only, same rule as input placeholders: a condition on
+    // "constructor" or "toString" is a missing path (false), never a
+    // prototype-chain read a payload could branch on without sending it.
+    if (
+      cur === null ||
+      typeof cur !== 'object' ||
+      !Object.prototype.hasOwnProperty.call(cur, seg)
+    ) {
+      return undefined;
+    }
     cur = (cur as Record<string, unknown>)[seg];
   }
   return cur;
@@ -855,8 +907,15 @@ export function resolvePath(obj: unknown, path: string): unknown {
 export function evaluateCondition(
   cond: StepCondition,
   outputs: Map<string, unknown>,
+  runInput?: unknown,
 ): boolean {
-  const output = outputs.get(cond.step);
+  // "input" reads the run input, so a webhook payload can branch a run
+  // before any step has produced output. An earlier step actually named
+  // "input" wins over the run input: its output is in the map.
+  const output =
+    cond.step === 'input' && !outputs.has('input')
+      ? runInput
+      : outputs.get(cond.step);
   if (output === undefined) return false;
   const actual = resolvePath(output, cond.path);
   if (actual === undefined) return false;
@@ -912,7 +971,7 @@ export function evaluateCondition(
  */
 export async function executeRun(runId: string): Promise<RunOutcome> {
   const { rows } = await pool.query(
-    `SELECT r.id, r.status, r.deadline_at, r.workflow_id, r.started_at, w.definition
+    `SELECT r.id, r.status, r.deadline_at, r.workflow_id, r.started_at, r.input, w.definition
      FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
      WHERE r.id = $1`,
     [runId],
@@ -946,6 +1005,7 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
       runStartedAt,
       rows[0].deadline_at as string | null,
       cancellation,
+      rows[0].input as unknown,
     );
   } catch (err) {
     // Cancellation is not a failure: cancelRun already recorded the run
@@ -998,11 +1058,14 @@ async function executeRunBody(
   runStartedAt: number,
   initialDeadlineAt: string | null,
   cancellation: Cancellation,
+  runInput: unknown,
 ): Promise<RunOutcome> {
-  validateDefinition(def);
+  validateDefinition(def, { allowReservedStepIds: true });
 
   // Secrets (phase 3, decision 7): loaded once per run and passed to every
   // step, so {{ secrets.NAME }} is interpolated at execution time only.
+  // The run input (phase 4) rides along the same way, so steps can read
+  // {{ input.path }} and conditions can branch on the trigger payload.
   // A workflow with no stored secrets loads nothing and needs no key. A
   // missing key with stored secrets fails the run (the outer catch in
   // executeRun records it failed) instead of leaving it stuck in 'running'.
@@ -1098,9 +1161,9 @@ async function executeRunBody(
       // emitted here: succeeded when the join completes, failed when a
       // branch failure (or a timeout) throws out of the join.
       const parallelStarted = Date.now();
-      let outcome: RunOutcome | null;
+      let outcome: RunOutcome | 'skipped' | null;
       try {
-        outcome = await runParallelStep(runId, i, step, outputs, runDeadline, cancellation);
+        outcome = await runParallelStep(runId, i, step, outputs, runDeadline, cancellation, secrets, workflowId, runInput);
       } catch (err) {
         if (err instanceof RunCancelledError) throw err;
         if (err instanceof StepTimeoutError && (await isRunCancelled(runId))) {
@@ -1117,6 +1180,7 @@ async function executeRunBody(
         });
         throw err;
       }
+      if (outcome === 'skipped') continue; // runParallelStep recorded and emitted the skip
       if (outcome !== null) return outcome;
       await emitEvent({
         runId,
@@ -1128,7 +1192,7 @@ async function executeRunBody(
       });
       continue;
     }
-    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline, secrets, workflowId, cancellation);
+    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline, secrets, workflowId, cancellation, runInput);
     if (outcome !== 'done' && outcome !== 'skipped') return outcome;
   }
 
@@ -1164,6 +1228,7 @@ async function executeOneStep(
   secrets: Map<string, string>,
   workflowId: string,
   cancellation: Cancellation,
+  runInput: unknown,
 ): Promise<'done' | 'skipped' | RunOutcome> {
   if (cancellation.cancelled()) throw new RunCancelledError(runId);
   await throwIfRunCancelled(runId);
@@ -1189,12 +1254,23 @@ async function executeOneStep(
     deadline === runDeadline && runDeadline !== undefined
       ? 'run deadline'
       : 'step timeout';
+  // A skipped receipt is final for its step id, for every step type:
+  // check it before the condition, the wait config, or anything else is
+  // re-judged on resume. A PATCH that flips the condition or adds a bad
+  // placeholder during a park must not resurrect or fail a skipped step.
+  // (Change the step id to force re-evaluation.)
+  const { rows: skippedReceipt } = await pool.query(
+    `SELECT status FROM step_executions
+     WHERE run_id = $1 AND step_index = $2 AND step_id = $3 AND status = 'skipped'`,
+    [runId, ledgerIndex, step.id],
+  );
+  if (skippedReceipt.length > 0) return 'skipped';
   // Branching: a false condition records the step as skipped and moves on.
   // The skip is a ledger row, not an absence, so resume, replay, and the
   // API all see the decision. A skipped receipt is final for its step id,
   // like a succeeded one: changing the condition text does not invalidate
   // it (change the step id to force a re-evaluation).
-  if (step.if !== undefined && !evaluateCondition(step.if, outputs)) {
+  if (step.if !== undefined && !evaluateCondition(step.if, outputs, runInput)) {
     await pool.query(
       `INSERT INTO step_executions (run_id, step_id, step_index, input, status, started_at, finished_at)
        VALUES ($1, $2, $3, $4, 'skipped', now(), now())
@@ -1223,7 +1299,7 @@ async function executeOneStep(
   if (step.type === 'wait') {
     let outcome: RunOutcome | null;
     try {
-      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, deadline, deadlineLabel, isBranch, cancellation);
+      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, deadline, deadlineLabel, isBranch, cancellation, secrets, runInput);
     } catch (err) {
       if (err instanceof RunCancelledError) throw err;
       if (err instanceof StepTimeoutError && (await isRunCancelled(runId))) {
@@ -1315,16 +1391,27 @@ async function executeOneStep(
       throw new StepTimeoutError(message);
     }
     try {
-      // Secrets are interpolated into a copy of the step, at execution time
-      // only: the ledger input recorded above keeps the raw config with its
-      // {{ secrets.NAME }} placeholders, so no secret value is ever stored.
+      // Secrets and run input are interpolated into a copy of the step, at
+      // execution time only: the ledger input recorded above keeps the raw
+      // config with its placeholders, so no secret value is ever stored
+      // and the input lives only on the run row. One pass for both kinds
+      // (see interpolate.ts): a webhook payload containing the literal
+      // text {{ secrets.NAME }} stays text, it never pulls the secret in.
       // An unknown reference fails the step (not retried: it would fail
-      // identically) with the name in the error, never the value.
+      // identically) with the name or path in the error, never a value.
       const execStep: StepDefinition = {
         ...step,
-        config: interpolateValue(step.config, secrets) as Record<string, unknown>,
+        config: interpolateConfig(step.config, {
+          secrets,
+          input: runInput,
+        }) as Record<string, unknown>,
       };
       const output = await runStep(runId, ledgerIndex, execStep, deadline, cancellation);
+      if (jsonDepthExceeds(output, MAX_JSON_DEPTH)) {
+        throw new Error(
+          `step "${step.id}": output is nested too deeply (over ${MAX_JSON_DEPTH} levels)`,
+        );
+      }
       // Scrub the output before recording it: an endpoint that echoes a
       // header or a query param back would otherwise leak the secret value
       // into the ledger. The in-memory output is scrubbed too, so later
@@ -1488,7 +1575,10 @@ async function runParallelStep(
   outputs: Map<string, unknown>,
   runDeadline: number | undefined,
   cancellation: Cancellation,
-): Promise<RunOutcome | null> {
+  secrets: Map<string, string>,
+  workflowId: string,
+  runInput: unknown,
+): Promise<RunOutcome | 'skipped' | null> {
   if (cancellation.cancelled()) throw new RunCancelledError(runId);
   await throwIfRunCancelled(runId);
   const branches = (step.config as unknown as ParallelConfig).branches;
@@ -1497,6 +1587,74 @@ async function runParallelStep(
      WHERE run_id = $1 AND step_index = $2`,
     [runId, stepIndex],
   );
+  if (jrows.length === 0) {
+    // A skipped receipt is final for its step id, join row or not: a
+    // skipped parallel step has no join row, so without this check a
+    // resume after a PATCH flipped the condition would fan out anyway
+    // while the receipt stayed skipped. Same rule the http sibling honors.
+    const { rows: receipt } = await pool.query(
+      `SELECT status FROM step_executions
+       WHERE run_id = $1 AND step_index = $2 AND step_id = $3
+         AND status IN ('succeeded', 'skipped')`,
+      [runId, stepIndex, step.id],
+    );
+    if (receipt.length > 0) {
+      return receipt[0].status === 'skipped' ? 'skipped' : null;
+    }
+    // First encounter only: on resume the join row is the record, and a
+    // completed fan-out must not be re-judged. A parallel step carries an
+    // `if` like any step: false records skipped and never fans out. (This
+    // was silently ignored before input conditions made gating a fan-out
+    // on the payload the obvious author move.)
+    if (step.if !== undefined && !evaluateCondition(step.if, outputs, runInput)) {
+      await pool.query(
+        `INSERT INTO step_executions (run_id, step_id, step_index, input, status, started_at, finished_at)
+         VALUES ($1, $2, $3, $4, 'skipped', now(), now())
+         ON CONFLICT (run_id, step_index) DO UPDATE
+           SET step_id = EXCLUDED.step_id,
+               status = 'skipped',
+               input = EXCLUDED.input,
+               output = NULL,
+               error = NULL,
+               started_at = now(),
+               finished_at = now()
+           WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')
+              OR step_executions.step_id <> EXCLUDED.step_id`,
+        [runId, step.id, stepIndex, JSON.stringify(step.config ?? {})],
+      );
+      await emitEvent({ runId, workflowId, type: 'step_skipped', stepId: step.id, stepIndex });
+      return 'skipped';
+    }
+    // Config strings outside the branches resolve like any step's, so a
+    // missing input path or unknown secret fails here instead of being
+    // silently ignored. Branch steps are excluded: their configs resolve
+    // in the branch job, and resolving them here would bake secret values
+    // into the branch job payloads.
+    try {
+      const { branches: _branches, ...rest } = (step.config ?? {}) as Record<string, unknown>;
+      interpolateConfig(rest, { secrets, input: runInput });
+    } catch (err) {
+      const message = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
+      await pool.query(
+        `INSERT INTO step_executions (run_id, step_id, step_index, input, status, error, started_at, finished_at)
+         VALUES ($1, $2, $3, $4, 'failed', $5, now(), now())
+         ON CONFLICT (run_id, step_index) DO UPDATE
+           SET step_id = EXCLUDED.step_id,
+               status = 'failed',
+               input = EXCLUDED.input,
+               error = EXCLUDED.error,
+               finished_at = now()
+           WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')`,
+        [runId, step.id, stepIndex, JSON.stringify(step.config ?? {}), message],
+      );
+      await pool.query(
+        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
+        [runId],
+      );
+      // No event here: the caller's catch emits step_failed for parallel.
+      throw new Error(`step "${step.id}" failed: ${message}`);
+    }
+  }
   // The step's own timeout is measured from when its ledger row started
   // (the fan-out). The run deadline is checked here too, since a join can
   // sit for many polls and the loop's pre-step check only runs once.
@@ -1547,7 +1705,7 @@ async function runParallelStep(
       if (rrows[0]?.status === 'cancelled') {
         throw new RunCancelledError(runId);
       }
-      await client.query(
+      const { rows: claimRows } = await client.query(
         `INSERT INTO step_executions (run_id, step_id, step_index, input, status, started_at)
          VALUES ($1, $2, $3, $4, 'running', now())
          ON CONFLICT (run_id, step_index) DO UPDATE
@@ -1560,9 +1718,17 @@ async function runParallelStep(
                started_at = now(),
                finished_at = NULL
            WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')
-              OR step_executions.step_id <> EXCLUDED.step_id`,
+              OR step_executions.step_id <> EXCLUDED.step_id
+         RETURNING id`,
         [runId, step.id, stepIndex, JSON.stringify(step.config ?? {})],
       );
+      if (claimRows.length === 0) {
+        // The receipt is terminal (succeeded, skipped, or cancelled):
+        // fan out nothing. The receipt check above normally catches
+        // this; the claim guard is the race-proof backstop.
+        await client.query('ROLLBACK');
+        return 'skipped';
+      }
       await client.query(
         `INSERT INTO parallel_joins (run_id, step_index, step_id, branch_count)
          VALUES ($1, $2, $3, $4)`,
@@ -1661,7 +1827,7 @@ export async function executeBranch(opts: {
   }
   // The run deadline bounds branch steps too: load it from the run row.
   const { rows: drows } = await pool.query(
-    `SELECT deadline_at, workflow_id, status FROM workflow_runs WHERE id = $1`,
+    `SELECT deadline_at, workflow_id, status, input FROM workflow_runs WHERE id = $1`,
     [runId],
   );
   if (drows[0]?.status === 'cancelled') return { kind: 'cancelled' };
@@ -1688,6 +1854,7 @@ export async function executeBranch(opts: {
         secrets,
         workflowId,
         cancellation,
+        drows[0]?.input as unknown,
       );
       if (outcome !== 'done' && outcome !== 'skipped') {
         return cancellation.cancelled() ? { kind: 'cancelled' } : outcome;
@@ -1782,6 +1949,8 @@ async function runWaitStep(
   deadlineLabel: string | undefined,
   isBranch: boolean,
   cancellation: Cancellation,
+  secrets: Map<string, string>,
+  runInput: unknown,
 ): Promise<RunOutcome | null> {
   const seconds = (step.config as unknown as WaitConfig).seconds;
   const resumeAt = new Date(Date.now() + seconds * 1000);
@@ -1800,6 +1969,36 @@ async function runWaitStep(
   if (wrows.length > 0) {
     outputs.set(step.id, wrows[0].output as unknown);
     return null;
+  }
+
+  // Wait config strings resolve like any step's: a missing input path or
+  // unknown secret fails the step instead of being silently ignored. The
+  // resolved copy is discarded; seconds is a number, never a template.
+  // After the elapsed check above, so a completed wait is never re-judged
+  // on resume.
+  try {
+    interpolateConfig(step.config, { secrets, input: runInput });
+  } catch (err) {
+    const message = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
+    await pool.query(
+      `INSERT INTO step_executions (run_id, step_id, step_index, input, status, error, started_at, finished_at)
+       VALUES ($1, $2, $3, $4, 'failed', $5, now(), now())
+       ON CONFLICT (run_id, step_index) DO UPDATE
+         SET step_id = EXCLUDED.step_id,
+             status = 'failed',
+             input = EXCLUDED.input,
+             error = EXCLUDED.error,
+             finished_at = now()
+         WHERE step_executions.status NOT IN ('succeeded', 'skipped', 'cancelled')`,
+      [runId, step.id, stepIndex, JSON.stringify(step.config ?? {}), message],
+    );
+    if (!isBranch) {
+      await pool.query(
+        `UPDATE workflow_runs SET status = 'failed', finished_at = now() WHERE id = $1 AND status = 'running'`,
+        [runId],
+      );
+    }
+    throw new Error(`step "${step.id}" failed: ${message}`);
   }
 
   // A wait that would end past the deadline never starts: it times out now
@@ -1937,26 +2136,67 @@ async function runHttpRequest(
   if (!url || typeof url !== 'string') {
     throw new Error(`http_request "${stepId}": config.url is required`);
   }
+  // A malformed URL, method, or header can never succeed on retry, and
+  // with input interpolation a webhook caller controls these values:
+  // classify construction errors as plain (non-retryable) instead of
+  // letting fetch throw a TypeError that burns the whole backoff ladder.
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new Error(`http_request "${stepId}": invalid url ${JSON.stringify(url)}`);
+  }
+  // Only http and https: a data: or file: URL from a payload must not
+  // forge a step output, and credentials in the URL are a construction
+  // error fetch would throw retryably. Both fail once, here.
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(
+      `http_request "${stepId}": url scheme must be http or https, got ${JSON.stringify(parsedUrl.protocol)}`,
+    );
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error(`http_request "${stepId}": url must not contain credentials`);
+  }
   const method = (config.method ?? 'GET').toUpperCase();
-  const headers: Record<string, string> = { ...(config.headers ?? {}) };
+  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(method)) {
+    throw new Error(`http_request "${stepId}": invalid method ${JSON.stringify(method)}`);
+  }
+  if (method === 'CONNECT' || method === 'TRACE' || method === 'TRACK') {
+    throw new Error(`http_request "${stepId}": method ${method} is not supported`);
+  }
+  const headerRecord: Record<string, string> = { ...(config.headers ?? {}) };
   // Deterministic idempotency key: a retried attempt of the same step sends
   // the same key, so a receiver that honors it dedupes instead of applying
   // the request twice. This covers the crash window where the response came
   // back but the success row was never written. An author-supplied key wins.
-  const hasIdempotencyKey = Object.keys(headers).some(
+  const hasIdempotencyKey = Object.keys(headerRecord).some(
     (k) => k.toLowerCase() === 'idempotency-key',
   );
   if (!hasIdempotencyKey) {
-    headers['idempotency-key'] = `${runId}:${stepIndex}`;
+    headerRecord['idempotency-key'] = `${runId}:${stepIndex}`;
+  }
+  // fetch silently drops a "__proto__" header on the wire even when the
+  // Headers object holds it, so refuse it loudly instead of sending a
+  // request that is missing a header the author set.
+  if (Object.keys(headerRecord).some((k) => k.toLowerCase() === '__proto__')) {
+    throw new Error(`http_request "${stepId}": header name "__proto__" is not supported`);
+  }
+  // Build Headers from entries, not the record: record conversion drops
+  // magic keys silently, entries preserve them. Construction also
+  // validates names and values the way fetch would, up front.
+  let headers: Headers;
+  try {
+    headers = new Headers(Object.entries(headerRecord));
+  } catch (err) {
+    throw new Error(
+      `http_request "${stepId}": invalid header: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
   let body: string | undefined;
   if (config.body !== undefined && method !== 'GET' && method !== 'HEAD') {
     body = typeof config.body === 'string' ? config.body : JSON.stringify(config.body);
-    const hasContentType = Object.keys(headers).some(
-      (k) => k.toLowerCase() === 'content-type',
-    );
-    if (!hasContentType) {
-      headers['content-type'] = 'application/json';
+    if (!headers.has('content-type')) {
+      headers.set('content-type', 'application/json');
     }
   }
 

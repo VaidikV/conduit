@@ -10,6 +10,8 @@ import {
   rerunRun,
   scheduleRun,
   triggerWorkflow,
+  jsonDepthExceeds,
+  MAX_JSON_DEPTH,
   validateDefinition,
 } from '../lib/executor.js';
 import {
@@ -59,6 +61,11 @@ function verifyWebhookSignature(
 const app = express();
 app.use(
   express.json({
+    // strict: false so a scalar JSON body ("hello", 42) is a valid run
+    // input for manual and webhook triggers instead of a misleading
+    // "not valid JSON" 400. Object-expecting handlers validate fields,
+    // and noBodyError rejects scalars on no-body endpoints.
+    strict: false,
     verify: (req, _res, buf) => {
       (req as RawBodyRequest).rawBody = buf;
     },
@@ -122,11 +129,14 @@ function noBodyError(req: express.Request, allowedQuery: string[]): string | nul
   if (hasBody && type !== 'application/json') {
     return 'this endpoint takes no body';
   }
-  if (
-    req.body &&
+  // Any parsed body counts, scalar and null included, except the empty
+  // object body-parser leaves when there was no body at all.
+  const isEmptyObject =
+    req.body !== null &&
     typeof req.body === 'object' &&
-    (Array.isArray(req.body) || Object.keys(req.body).length > 0)
-  ) {
+    !Array.isArray(req.body) &&
+    Object.keys(req.body).length === 0;
+  if (hasBody && !isEmptyObject) {
     return 'this endpoint takes no body';
   }
   return null;
@@ -302,6 +312,12 @@ app.post('/workflows/:id/run', handle(async (req, res) => {
     res.status(404).json({ error: 'workflow not found' });
     return;
   }
+  // Caller-controlled input gets the same depth bound as definitions:
+  // stringifying a 5000-deep body would overflow the stack into a 500.
+  if (jsonDepthExceeds(req.body, MAX_JSON_DEPTH)) {
+    res.status(400).json({ error: `input is nested too deeply (over ${MAX_JSON_DEPTH} levels)` });
+    return;
+  }
   const { runId, jobId } = await scheduleRun({
     workflowId: req.params.id,
     workflowName: rows[0].name as string,
@@ -355,6 +371,10 @@ app.post('/workflows/:id/trigger', handle(async (req, res) => {
     req.header('x-event-id') ?? req.header('idempotency-key') ?? undefined;
   if (eventId !== undefined && (eventId.length === 0 || eventId.length > 255)) {
     res.status(400).json({ error: 'event id must be 1 to 255 characters' });
+    return;
+  }
+  if (jsonDepthExceeds(req.body, MAX_JSON_DEPTH)) {
+    res.status(400).json({ error: `input is nested too deeply (over ${MAX_JSON_DEPTH} levels)` });
     return;
   }
   const result = await triggerWorkflow({

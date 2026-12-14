@@ -356,37 +356,6 @@ export async function loadSecretsForRun(runId: string): Promise<Map<string, stri
   return loadSecretsForWorkflow(rows[0].workflow_id as string);
 }
 
-const SECRET_REF_RE = /\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}/g;
-
-/**
- * Deep-walk a step config (or any JSON value) and replace every
- * {{ secrets.NAME }} reference with the decrypted value. Throws naming the
- * missing secret when a reference has no stored secret; the value itself is
- * never included in the error.
- */
-export function interpolateValue(value: unknown, secrets: Map<string, string>): unknown {
-  if (typeof value === 'string') {
-    return value.replace(SECRET_REF_RE, (_match, name: string) => {
-      const secret = secrets.get(name);
-      if (secret === undefined) {
-        throw new Error(`unknown secret "${name}": no secret with that name is stored for this workflow`);
-      }
-      return secret;
-    });
-  }
-  if (Array.isArray(value)) {
-    return value.map((v) => interpolateValue(v, secrets));
-  }
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = interpolateValue(v, secrets);
-    }
-    return out;
-  }
-  return value;
-}
-
 /**
  * Replace every secret value in a string with [redacted], so a value that an
  * endpoint echoed back (in a response body or an error) never lands in the
@@ -410,7 +379,14 @@ export function scrubValue(value: unknown, secrets: Map<string, string>): unknow
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = scrubValue(v, secrets);
+      // defineProperty so a "__proto__" key survives as data (see
+      // interpolate.ts); assignment would set the prototype and drop it.
+      Object.defineProperty(out, k, {
+        value: scrubValue(v, secrets),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }

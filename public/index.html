@@ -147,6 +147,18 @@
   .secret-box p { margin: 8px 0 0; word-break: break-all; }
   .secret-box code { font-size: 12px; }
   .empty { color: var(--muted); font-size: 14px; padding: 8px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 0 0 10px; padding: 0; }
+  .hint .mono { white-space: nowrap; }
+  .metrics-table { table-layout: fixed; }
+  .metrics-table th { font-size: 11px; letter-spacing: 0; }
+  .metrics-table td, .metrics-table th { padding: 8px 4px; }
+  .metrics-table th:nth-child(1) { width: 30%; }
+  .metrics-table th:nth-child(2) { width: 10%; }
+  .metrics-table th:nth-child(3) { width: 15%; }
+  .metrics-table th:nth-child(4) { width: 19%; }
+  .metrics-table th:nth-child(5) { width: 12%; }
+  .metrics-table th:nth-child(6) { width: 14%; }
+  .metrics-table td:first-child { overflow-wrap: anywhere; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
   td, th { text-align: left; padding: 8px 6px; border-top: 1px solid var(--border); vertical-align: top; }
@@ -216,6 +228,7 @@
       <h2>New workflow</h2>
       <input id="wfName" type="text" placeholder="Name" autocomplete="off">
       <textarea id="wfDef" spellcheck="false"></textarea>
+      <p class="hint">Steps can read <span class="mono">{{ input.field }}</span> and <span class="mono">{{ secrets.NAME }}</span>.</p>
       <button id="createBtn">Create workflow</button>
       <p class="error" id="createError"></p>
       <div id="webhookSecretBox" class="secret-box" hidden>
