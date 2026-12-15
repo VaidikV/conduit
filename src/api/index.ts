@@ -118,8 +118,41 @@ function handle(fn: AsyncHandler): express.RequestHandler {
  * error message, or null when the request is clean. `allowedQuery` names
  * the query keys the endpoint actually reads.
  */
+/**
+ * Query keys as they arrived in the URL, not as the query parser kept
+ * them. The parser silently drops keys like the empty key and
+ * __proto__, so a strictness check over req.query alone would wave
+ * ?__proto__=x through as if no parameter was passed. Decoding follows
+ * the parser: + is a space, percent escapes decode, and a key that
+ * cannot decode stays raw and therefore unknown.
+ */
+function queryKeys(req: express.Request): string[] {
+  // Slice from the first ?, not split: a ? inside a value is data, and
+  // parameters after a later & are still parameters the parser reads,
+  // so they must stay visible to the strictness check.
+  const at = req.url.indexOf('?');
+  const qs = at === -1 ? '' : req.url.slice(at + 1);
+  if (qs.length === 0) return [];
+  return qs.split('&').map((pair) => {
+    const raw = pair.split('=')[0];
+    try {
+      return decodeURIComponent(raw.replaceAll('+', ' '));
+    } catch {
+      return raw;
+    }
+  });
+}
+
+function unknownQueryParam(
+  req: express.Request,
+  allowedQuery: string[],
+): string | null {
+  const unknown = queryKeys(req).find((k) => !allowedQuery.includes(k));
+  return unknown === undefined ? null : unknown;
+}
+
 function noBodyError(req: express.Request, allowedQuery: string[]): string | null {
-  const unknown = Object.keys(req.query).filter((k) => !allowedQuery.includes(k));
+  const unknown = queryKeys(req).filter((k) => !allowedQuery.includes(k));
   if (unknown.length > 0) return `unknown query parameter: ${unknown[0]}`;
   const length = Number(req.header('content-length') ?? 0);
   // A chunked body carries no content-length, so transfer-encoding is
@@ -146,7 +179,12 @@ const JOB_STATUSES = ['queued', 'claimed', 'running', 'succeeded', 'failed', 'de
 const JOB_COLUMNS =
   'id, queue, kind, status, attempts, max_attempts, replay_count, payload, claimed_by, created_at, updated_at';
 
-app.get('/health', handle(async (_req, res) => {
+app.get('/health', handle(async (req, res) => {
+  const unknownHealth = unknownQueryParam(req, []);
+  if (unknownHealth !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknownHealth}` });
+    return;
+  }
   try {
     await pool.query('SELECT 1');
     res.json({ ok: true, db: 'up' });
@@ -155,16 +193,80 @@ app.get('/health', handle(async (_req, res) => {
   }
 }));
 
-app.get('/workflows', handle(async (_req, res) => {
+// Workflow search and filter (phase 4, item 12): as the pile grows, the
+// list needs a way to find one workflow. ?search= is a case-insensitive
+// substring match on the name, ?trigger= narrows to one trigger kind,
+// and both combine. Strict like GET /jobs: an unknown parameter is a
+// 400, because a typo silently ignored would list everything when the
+// operator asked for a slice. The search text is literal, never a LIKE
+// pattern: %, _, and \ in it are escaped, so searching "100%" finds a
+// name containing 100%, not every name containing 100.
+const WORKFLOW_TRIGGERS = ['manual', 'cron', 'webhook'];
+app.get('/workflows', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, ['search', 'trigger']);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
+  if (req.query.search !== undefined && typeof req.query.search !== 'string') {
+    res.status(400).json({ error: 'search must be a single string' });
+    return;
+  }
+  const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+  if (search.includes('\0')) {
+    res.status(400).json({ error: 'search must not contain a NUL byte' });
+    return;
+  }
+  if ([...search].length > 200) {
+    res.status(400).json({ error: 'search must be at most 200 characters' });
+    return;
+  }
+  if (
+    req.query.trigger !== undefined &&
+    (typeof req.query.trigger !== 'string' ||
+      !WORKFLOW_TRIGGERS.includes(req.query.trigger))
+  ) {
+    res.status(400).json({ error: 'trigger must be manual, cron, or webhook' });
+    return;
+  }
+  const trigger = typeof req.query.trigger === 'string' ? req.query.trigger : null;
+  const conditions: string[] = [];
+  const params: string[] = [];
+  if (search.length > 0) {
+    params.push(`%${search.replace(/[\\%_]/g, '\\$&')}%`);
+    conditions.push(`name ILIKE $${params.length} ESCAPE '\\'`);
+  }
+  if (trigger === 'manual') {
+    // Manual is the default everywhere else in the system: a missing
+    // trigger or type means manual, and rows written before validation
+    // tightened can carry odd types. The three filters partition the
+    // list, so manual is everything that is not cron or webhook, and no
+    // workflow is invisible to every filter while labeled manual.
+    conditions.push(
+      `(definition -> 'trigger' ->> 'type' IS DISTINCT FROM 'cron'
+        AND definition -> 'trigger' ->> 'type' IS DISTINCT FROM 'webhook')`,
+    );
+  } else if (trigger !== null) {
+    params.push(trigger);
+    conditions.push(`definition -> 'trigger' ->> 'type' = $${params.length}`);
+  }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const { rows } = await pool.query(
-    'SELECT id, name, definition, next_run_at FROM workflows ORDER BY name',
+    `SELECT id, name, definition, next_run_at FROM workflows ${where}
+     ORDER BY name, id`,
+    params,
   );
   res.json(rows);
 }));
 
 app.post('/workflows', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
   const { name, definition, webhookSecret } = req.body ?? {};
-  if (typeof name !== 'string' || name.length === 0) {
+  if (typeof name !== 'string' || name.trim().length === 0) {
     res.status(400).json({ error: 'name is required' });
     return;
   }
@@ -219,6 +321,11 @@ app.post('/workflows', handle(async (req, res) => {
 // secret, or generates one (returned once, like creation) when there is
 // none. A stored secret is never returned, only a newly set one.
 app.patch('/workflows/:id', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
   const { name, definition, webhookSecret } = req.body ?? {};
   const hasName = name !== undefined;
   const hasDefinition = definition !== undefined;
@@ -227,7 +334,7 @@ app.patch('/workflows/:id', handle(async (req, res) => {
     res.status(400).json({ error: 'nothing to update: pass name, definition, or webhookSecret' });
     return;
   }
-  if (hasName && (typeof name !== 'string' || name.length === 0)) {
+  if (hasName && (typeof name !== 'string' || name.trim().length === 0)) {
     res.status(400).json({ error: 'name must be a non-empty string' });
     return;
   }
@@ -397,6 +504,11 @@ app.post('/workflows/:id/trigger', handle(async (req, res) => {
 // responses carry names and timestamps only, and the workflow responses
 // never include secrets at all.
 app.post('/workflows/:id/secrets', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
   const { rows } = await pool.query('SELECT id FROM workflows WHERE id = $1', [
     req.params.id,
   ]);
@@ -438,6 +550,11 @@ app.post('/workflows/:id/secrets', handle(async (req, res) => {
 }));
 
 app.get('/workflows/:id/secrets', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
   const { rows } = await pool.query('SELECT id FROM workflows WHERE id = $1', [
     req.params.id,
   ]);
@@ -454,6 +571,11 @@ app.get('/workflows/:id/secrets', handle(async (req, res) => {
 }));
 
 app.delete('/workflows/:id/secrets/:name', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
   const { rowCount } = await pool.query(
     `DELETE FROM secrets WHERE workflow_id = $1 AND name = $2`,
     [req.params.id, req.params.name],
@@ -471,9 +593,9 @@ app.delete('/workflows/:id/secrets/:name', handle(async (req, res) => {
 app.get('/metrics', handle(async (req, res) => {
   // Strict like GET /jobs: a typo'd workflowId silently ignored would
   // report every workflow when the operator asked for one.
-  const unknown = Object.keys(req.query).filter((k) => k !== 'workflowId');
-  if (unknown.length > 0) {
-    res.status(400).json({ error: `unknown query parameter: ${unknown[0]}` });
+  const unknown = unknownQueryParam(req, ['workflowId']);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
   if (
@@ -562,6 +684,11 @@ app.get('/metrics', handle(async (req, res) => {
 }));
 
 app.get('/workflows/:id/runs', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
   const { rows } = await pool.query(
     `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at, rerun_of
      FROM workflow_runs WHERE workflow_id = $1 ORDER BY started_at DESC LIMIT 20`,
@@ -571,6 +698,11 @@ app.get('/workflows/:id/runs', handle(async (req, res) => {
 }));
 
 app.get('/runs/:id', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
   const { rows } = await pool.query('SELECT * FROM workflow_runs WHERE id = $1', [
     req.params.id,
   ]);
@@ -648,6 +780,11 @@ app.post('/runs/:id/rerun', handle(async (req, res) => {
 }));
 
 app.get('/jobs/:id', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
   const { rows } = await pool.query(
     `SELECT j.id, j.kind, j.status, j.attempts, j.claimed_by, j.created_at,
             j.updated_at, r.workflow_id, w.name AS workflow_name
@@ -709,11 +846,9 @@ const JOB_LIST_SELECT = `
 app.get('/jobs', handle(async (req, res) => {
   // Strict like batch replay: a typo'd parameter silently ignored would
   // show the operator a wider pile than the one they asked for.
-  const unknown = Object.keys(req.query).filter(
-    (k) => k !== 'status' && k !== 'workflowId',
-  );
-  if (unknown.length > 0) {
-    res.status(400).json({ error: `unknown query parameter: ${unknown[0]}` });
+  const unknown = unknownQueryParam(req, ['status', 'workflowId']);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
   const status = req.query.status;

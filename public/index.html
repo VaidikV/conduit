@@ -118,6 +118,20 @@
   #runDetail > details { margin-bottom: 8px; }
   td:first-child { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .col-failed { white-space: nowrap; }
+  .wf-filter { display: flex; gap: 8px; margin-bottom: 8px; }
+  .wf-filter input { flex: 1; min-width: 0; margin-bottom: 0; min-height: 44px; }
+  .wf-count { color: var(--muted); font-size: 13px; margin: 0; padding: 2px 8px 6px; }
+  select.wf-trigger {
+    font: inherit;
+    font-size: 13px;
+    flex: none;
+    min-height: 44px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: #fff;
+    color: var(--text);
+  }
   select.dead-filter {
     font: inherit;
     font-size: 13px;
@@ -222,6 +236,15 @@
   <div>
     <section class="card">
       <h2>Workflows</h2>
+      <div class="wf-filter">
+        <input id="wfSearch" type="search" placeholder="Search workflows" autocomplete="off" maxlength="200" aria-label="Search workflows">
+        <select id="wfTrigger" class="wf-trigger" aria-label="Filter by trigger">
+          <option value="">All triggers</option>
+          <option value="manual">Manual</option>
+          <option value="cron">Cron</option>
+          <option value="webhook">Webhook</option>
+        </select>
+      </div>
       <div id="workflowList"><p class="empty">Loading</p></div>
     </section>
     <section class="card">

@@ -390,9 +390,25 @@ export function validateDefinition(
   if (jsonDepthExceeds(def, MAX_JSON_DEPTH)) {
     throw new Error(`definition is nested too deeply (over ${MAX_JSON_DEPTH} levels)`);
   }
+  // A missing trigger, or a trigger with no type, means manual: that is
+  // how the scheduler, the executor, and the UI already read it, and the
+  // workflow search filter counts those rows as manual. A trigger that
+  // is present must be an object with a string type, though: a string,
+  // array, or null trigger, or a type like ["cron"], used to be accepted
+  // and then silently never scheduled, never webhook-triggered, and
+  // invisible to every trigger filter.
+  if (
+    d.trigger !== undefined &&
+    (d.trigger === null || typeof d.trigger !== 'object' || Array.isArray(d.trigger))
+  ) {
+    throw new Error('trigger must be an object');
+  }
   const trigger = d.trigger as Record<string, unknown> | undefined;
-  if (trigger?.type !== undefined && !KNOWN_TRIGGER_TYPES.has(String(trigger.type))) {
-    throw new Error(`unknown trigger type: ${String(trigger.type)}`);
+  if (
+    trigger?.type !== undefined &&
+    (typeof trigger.type !== 'string' || !KNOWN_TRIGGER_TYPES.has(trigger.type))
+  ) {
+    throw new Error(`unknown trigger type: ${JSON.stringify(trigger.type)}`);
   }
   // A cron trigger needs a parseable expression. Before this check, a bad
   // cron was accepted at creation and then silently skipped by the
@@ -423,6 +439,10 @@ export function validateDefinition(
     // A timezone on a manual or webhook trigger would be silently ignored,
     // which reads as "scheduled in my zone" while doing nothing. Say so.
     throw new Error('timezone only applies to cron triggers');
+  } else if (trigger?.cron !== undefined) {
+    // Same silent-ignore class: a cron expression on a manual or webhook
+    // trigger reads as scheduled and never fires.
+    throw new Error('cron expression only applies to cron triggers');
   }
   // Overall run deadline (phase 3, decision 6): seconds from when execution
   // first starts, at most one day.

@@ -8,6 +8,12 @@ const esc = (s) =>
 const state = {
   workflows: [], selectedWf: null, runs: [], selectedRun: null,
   replayingAll: false, deadWf: '',
+  // Workflow search/filter. state.workflows always holds the full list
+  // (the dead-letter filter, duplicate-name labels, and the selected
+  // workflow read it), and the filtered slice is only what the list
+  // renders. wfSeq drops a slower earlier fetch resolving after a
+  // newer keystroke, so the list never shows a stale search.
+  wfSearch: '', wfTrigger: '', wfSeq: 0,
   // Run ids with a cancel or re-run request in flight. The 5s tick
   // rebuilds the list and detail, so disabling only the clicked button
   // would hand back a fresh enabled one mid-request, and the list and
@@ -96,23 +102,77 @@ async function refreshHealth() {
 }
 
 async function refreshWorkflows() {
-  const wfs = await api('/workflows');
-  state.workflows = wfs;
+  const seq = ++state.wfSeq;
+  // The input caps at 200 characters (maxlength), matching the API.
+  // Clamp here too: a longer search would 400, the tick would swallow
+  // it, and the list would silently freeze on a stale slice.
+  const search = [...state.wfSearch.trim()].slice(0, 200).join('');
+  const trigger = state.wfTrigger;
+  const filtering = search.length > 0 || trigger !== '';
+  const qs = new URLSearchParams();
+  if (search) qs.set('search', search);
+  if (trigger) qs.set('trigger', trigger);
+  const [all, shown] = filtering
+    ? await Promise.all([api('/workflows'), api(`/workflows?${qs}`)])
+    : [await api('/workflows'), null];
+  if (seq !== state.wfSeq) return;
+  // The full and filtered lists are two requests: a workflow created
+  // between them can be in the slice but not the full list, which would
+  // render an impossible count like "2 of 1" and hide that row from the
+  // dead-letter filter. Merge by id so the full list is always a
+  // superset of what is shown.
+  if (shown) {
+    const known = new Set(all.map((w) => w.id));
+    const merged = shown.filter((w) => !known.has(w.id));
+    if (merged.length > 0) {
+      all.push(...merged);
+      // Match the API order (Postgres name collation, then id), not
+      // localeCompare: locale order would flip the dead-letter filter
+      // options while a search is active and flip them back after.
+      const byCodePoint = (x, y) => {
+        const xi = [...x], yi = [...y];
+        for (let i = 0; i < Math.min(xi.length, yi.length); i++) {
+          const d = xi[i].codePointAt(0) - yi[i].codePointAt(0);
+          if (d !== 0) return d;
+        }
+        return xi.length - yi.length;
+      };
+      all.sort((x, y) => byCodePoint(x.name, y.name) || byCodePoint(x.id, y.id));
+    }
+  }
+  state.workflows = all;
+  const wfs = shown ?? all;
   const el = $('workflowList');
-  if (wfs.length === 0) {
+  if (all.length === 0) {
     el.innerHTML = '<p class="empty">No workflows yet. Create one below.</p>';
     return;
   }
-  el.innerHTML = wfs
-    .map(
-      (w) => `<div class="row ${state.selectedWf === w.id ? 'selected' : ''}" data-wf="${esc(w.id)}">
+  if (wfs.length === 0) {
+    const what = trigger ? `${trigger} workflows` : 'workflows';
+    el.innerHTML = `<p class="empty">No ${esc(what)}${search ? ` match &ldquo;${esc(search)}&rdquo;` : ''}.</p>`;
+    return;
+  }
+  const count = filtering
+    ? `<p class="wf-count">${wfs.length} of ${all.length}</p>`
+    : '';
+  el.innerHTML = count + wfs
+    .map((w) => {
+      const trigger = w.definition?.trigger;
+      const type = typeof trigger?.type === 'string' ? trigger.type : null;
+      const label =
+        type === 'cron'
+          ? 'cron' + (typeof trigger.cron === 'string' && trigger.cron ? ' ' + esc(trigger.cron) : '') + (typeof trigger.timezone === 'string' && trigger.timezone ? ' (' + esc(tzLabel(trigger.timezone)) + ')' : '')
+          : type === 'webhook'
+            ? 'webhook'
+            : 'manual';
+      return `<div class="row ${state.selectedWf === w.id ? 'selected' : ''}" data-wf="${esc(w.id)}">
         <div class="grow">
           <div class="name">${esc(w.name)}</div>
-          <div class="sub">${w.definition?.trigger?.type === 'cron' ? 'cron ' + esc(w.definition.trigger.cron ?? '') + (w.definition.trigger.timezone ? ' (' + esc(tzLabel(w.definition.trigger.timezone)) + ')' : '') : 'manual'}${w.next_run_at ? ' <span class="keep">next ' + fmtTime(w.next_run_at, w.definition?.trigger?.timezone) + '</span>' : ''}</div>
+          <div class="sub">${label}${w.next_run_at ? ' <span class="keep">next ' + fmtTime(w.next_run_at, typeof trigger?.timezone === 'string' ? trigger.timezone : undefined) + '</span>' : ''}</div>
         </div>
         <button class="runBtn" data-wf="${esc(w.id)}">Run</button>
-      </div>`,
-    )
+      </div>`;
+    })
     .join('');
   el.querySelectorAll('.row').forEach((row) => {
     row.addEventListener('click', (e) => {
@@ -146,7 +206,7 @@ async function selectWorkflow(wfId) {
   $('secretsCard').hidden = false;
   await refreshSecrets();
   await refreshRuns();
-  refreshWorkflows();
+  refreshWorkflows().catch(() => {});
 }
 
 async function refreshSecrets() {
@@ -562,6 +622,12 @@ async function createWorkflow() {
     });
     $('wfName').value = '';
     $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
+    // Clear any search/filter, or the workflow just created could be
+    // filtered out of the list it should appear in.
+    state.wfSearch = '';
+    state.wfTrigger = '';
+    $('wfSearch').value = '';
+    $('wfTrigger').value = '';
     // A webhook workflow's secret is shown once, at creation.
     if (wf.webhook_secret) {
       $('webhookUrl').textContent = `${location.origin}/workflows/${wf.id}/trigger`;
@@ -577,6 +643,24 @@ async function createWorkflow() {
   }
 }
 
+let wfSearchTimer = null;
+$('wfSearch').addEventListener('input', (e) => {
+  state.wfSearch = e.target.value;
+  clearTimeout(wfSearchTimer);
+  wfSearchTimer = setTimeout(() => refreshWorkflows().catch(() => {}), 150);
+});
+$('wfSearch').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && e.target.value) {
+    e.target.value = '';
+    state.wfSearch = '';
+    clearTimeout(wfSearchTimer);
+    refreshWorkflows().catch(() => {});
+  }
+});
+$('wfTrigger').addEventListener('change', (e) => {
+  state.wfTrigger = e.target.value;
+  refreshWorkflows().catch(() => {});
+});
 $('createBtn').addEventListener('click', createWorkflow);
 $('saveSecretBtn').addEventListener('click', saveSecret);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
