@@ -228,7 +228,7 @@
       <h2>New workflow</h2>
       <input id="wfName" type="text" placeholder="Name" autocomplete="off">
       <textarea id="wfDef" spellcheck="false"></textarea>
-      <p class="hint">Steps can read <span class="mono">{{ input.field }}</span> and <span class="mono">{{ secrets.NAME }}</span>.</p>
+      <p class="hint">Steps can read <span class="mono">{{ input.field }}</span>, <span class="mono">{{ steps.fetch.status }}</span>, and <span class="mono">{{ secrets.NAME }}</span>.</p>
       <button id="createBtn">Create workflow</button>
       <p class="error" id="createError"></p>
       <div id="webhookSecretBox" class="secret-box" hidden>

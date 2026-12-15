@@ -9,7 +9,7 @@ import {
   isRetryable,
   retryDelayMs,
 } from './retry.js';
-import { interpolateConfig } from './interpolate.js';
+import { interpolateConfig, stepOutputRefs } from './interpolate.js';
 import {
   loadSecretsForRun,
   loadSecretsForWorkflow,
@@ -489,7 +489,8 @@ export function validateDefinition(
 
   const earlier = new Set<string>();
   for (const s of d.steps as StepDefinition[]) {
-    validateStep(s, earlier);
+    validateStep(s, earlier, earlier);
+    const beforeParallel = new Set(earlier);
     earlier.add(s.id);
     // Parallel steps (phase 3, decision 4): branches are lists of steps.
     // A branch step may read main steps that come before the parallel step,
@@ -509,12 +510,19 @@ export function validateDefinition(
           );
         }
         const branchEarlier = new Set<string>(earlier);
+        // Step output references in a branch see main steps before the
+        // parallel step plus earlier steps in the same branch. The
+        // parallel step itself has no output while its branches run, and
+        // another branch may not have run at all, so neither is visible:
+        // a reference to either would be a race dressed as data flow.
+        const branchRefs = new Set<string>(beforeParallel);
         for (const bs of bsteps as StepDefinition[]) {
           if (bs?.type === 'parallel') {
             throw new Error(`step "${s.id}": nested parallel steps are not supported`);
           }
-          validateStep(bs, branchEarlier);
+          validateStep(bs, branchEarlier, branchRefs);
           branchEarlier.add(bs.id);
+          branchRefs.add(bs.id);
         }
       }
     }
@@ -526,7 +534,11 @@ export function validateDefinition(
  * `earlierIds` is what its `if` condition may read: main steps so far for a
  * main step, plus its own branch's earlier steps for a branch step.
  */
-function validateStep(step: StepDefinition, earlierIds: Set<string>): void {
+function validateStep(
+  step: StepDefinition,
+  earlierIds: Set<string>,
+  refIds: Set<string>,
+): void {
   const s = step as unknown as Record<string, unknown>;
   if (!s || typeof s !== 'object') {
     throw new Error('each step must be an object');
@@ -565,6 +577,28 @@ function validateStep(step: StepDefinition, earlierIds: Set<string>): void {
     if (!earlierIds.has(cond.step as string) && cond.step !== 'input') {
       throw new Error(
         `step "${s.id}": if.step "${String(cond.step)}" must be an earlier step or "input"`,
+      );
+    }
+  }
+  // Step output references (phase 4, item 11): {{ steps.<id>.path }} in a
+  // config string may only read a step that is guaranteed to have run
+  // before this one, the same visibility rule as conditions. Unlike a
+  // missing input path, this is knowable at creation, so a forward, self,
+  // unknown, or cross-branch reference is a 400 here instead of a failed
+  // run later. A parallel step's own config excludes its branches: branch
+  // configs resolve in the branch job, against branch visibility.
+  const refConfig =
+    s.type === 'parallel' && s.config !== undefined
+      ? Object.fromEntries(
+          Object.entries(s.config as Record<string, unknown>).filter(
+            ([k]) => k !== 'branches',
+          ),
+        )
+      : s.config;
+  for (const refId of stepOutputRefs(refConfig)) {
+    if (!refIds.has(refId)) {
+      throw new Error(
+        `step "${s.id}": config references "steps.${refId}", which must be an earlier step`,
       );
     }
   }
@@ -1117,6 +1151,15 @@ async function executeRunBody(
     [runId],
   );
   const completedSteps = new Set(crows.map((r) => r.step_id as string));
+  // Skipped producers have no output to read. The set rides along so a
+  // {{ steps.<id> }} read of one fails naming the skip instead of a
+  // generic missing output, on resume exactly as on first execution.
+  const { rows: skrows } = await pool.query(
+    `SELECT step_id FROM step_executions
+     WHERE run_id = $1 AND status = 'skipped'`,
+    [runId],
+  );
+  const skippedSteps = new Set(skrows.map((r) => r.step_id as string));
 
   for (let i = 0; i < (def.steps ?? []).length; i++) {
     const step = (def.steps as StepDefinition[])[i];
@@ -1163,7 +1206,7 @@ async function executeRunBody(
       const parallelStarted = Date.now();
       let outcome: RunOutcome | 'skipped' | null;
       try {
-        outcome = await runParallelStep(runId, i, step, outputs, runDeadline, cancellation, secrets, workflowId, runInput);
+        outcome = await runParallelStep(runId, i, step, outputs, skippedSteps, runDeadline, cancellation, secrets, workflowId, runInput);
       } catch (err) {
         if (err instanceof RunCancelledError) throw err;
         if (err instanceof StepTimeoutError && (await isRunCancelled(runId))) {
@@ -1192,7 +1235,7 @@ async function executeRunBody(
       });
       continue;
     }
-    const outcome = await executeOneStep(runId, step, i, outputs, false, runDeadline, secrets, workflowId, cancellation, runInput);
+    const outcome = await executeOneStep(runId, step, i, outputs, skippedSteps, false, runDeadline, secrets, workflowId, cancellation, runInput);
     if (outcome !== 'done' && outcome !== 'skipped') return outcome;
   }
 
@@ -1223,6 +1266,7 @@ async function executeOneStep(
   step: StepDefinition,
   ledgerIndex: number,
   outputs: Map<string, unknown>,
+  skippedSteps: Set<string>,
   isBranch: boolean,
   runDeadline: number | undefined,
   secrets: Map<string, string>,
@@ -1264,7 +1308,10 @@ async function executeOneStep(
      WHERE run_id = $1 AND step_index = $2 AND step_id = $3 AND status = 'skipped'`,
     [runId, ledgerIndex, step.id],
   );
-  if (skippedReceipt.length > 0) return 'skipped';
+  if (skippedReceipt.length > 0) {
+    skippedSteps.add(step.id);
+    return 'skipped';
+  }
   // Branching: a false condition records the step as skipped and moves on.
   // The skip is a ledger row, not an absence, so resume, replay, and the
   // API all see the decision. A skipped receipt is final for its step id,
@@ -1286,6 +1333,7 @@ async function executeOneStep(
             OR step_executions.step_id <> EXCLUDED.step_id`,
       [runId, step.id, ledgerIndex, JSON.stringify(step.config ?? {})],
     );
+    skippedSteps.add(step.id);
     await emitEvent({ ...eventBase, type: 'step_skipped', durationMs: Date.now() - stepStarted });
     return 'skipped';
   }
@@ -1299,7 +1347,7 @@ async function executeOneStep(
   if (step.type === 'wait') {
     let outcome: RunOutcome | null;
     try {
-      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, deadline, deadlineLabel, isBranch, cancellation, secrets, runInput);
+      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, skippedSteps, deadline, deadlineLabel, isBranch, cancellation, secrets, runInput);
     } catch (err) {
       if (err instanceof RunCancelledError) throw err;
       if (err instanceof StepTimeoutError && (await isRunCancelled(runId))) {
@@ -1391,19 +1439,23 @@ async function executeOneStep(
       throw new StepTimeoutError(message);
     }
     try {
-      // Secrets and run input are interpolated into a copy of the step, at
-      // execution time only: the ledger input recorded above keeps the raw
-      // config with its placeholders, so no secret value is ever stored
-      // and the input lives only on the run row. One pass for both kinds
-      // (see interpolate.ts): a webhook payload containing the literal
-      // text {{ secrets.NAME }} stays text, it never pulls the secret in.
-      // An unknown reference fails the step (not retried: it would fail
-      // identically) with the name or path in the error, never a value.
+      // Secrets, run input, and earlier step outputs are interpolated
+      // into a copy of the step, at execution time only: the ledger input
+      // recorded above keeps the raw config with its placeholders, so no
+      // secret value is ever stored, the input lives only on the run row,
+      // and an output lives only on its producer's row. One pass for all
+      // kinds (see interpolate.ts): a webhook payload or a downstream
+      // response containing the literal text {{ secrets.NAME }} stays
+      // text, it never pulls the secret in. An unknown reference fails
+      // the step (not retried: it would fail identically) with the name
+      // or path in the error, never a value.
       const execStep: StepDefinition = {
         ...step,
         config: interpolateConfig(step.config, {
           secrets,
           input: runInput,
+          outputs,
+          skippedSteps,
         }) as Record<string, unknown>,
       };
       const output = await runStep(runId, ledgerIndex, execStep, deadline, cancellation);
@@ -1573,6 +1625,7 @@ async function runParallelStep(
   stepIndex: number,
   step: StepDefinition,
   outputs: Map<string, unknown>,
+  skippedSteps: Set<string>,
   runDeadline: number | undefined,
   cancellation: Cancellation,
   secrets: Map<string, string>,
@@ -1599,6 +1652,7 @@ async function runParallelStep(
       [runId, stepIndex, step.id],
     );
     if (receipt.length > 0) {
+      if (receipt[0].status === 'skipped') skippedSteps.add(step.id);
       return receipt[0].status === 'skipped' ? 'skipped' : null;
     }
     // First encounter only: on resume the join row is the record, and a
@@ -1622,6 +1676,7 @@ async function runParallelStep(
               OR step_executions.step_id <> EXCLUDED.step_id`,
         [runId, step.id, stepIndex, JSON.stringify(step.config ?? {})],
       );
+      skippedSteps.add(step.id);
       await emitEvent({ runId, workflowId, type: 'step_skipped', stepId: step.id, stepIndex });
       return 'skipped';
     }
@@ -1632,7 +1687,7 @@ async function runParallelStep(
     // into the branch job payloads.
     try {
       const { branches: _branches, ...rest } = (step.config ?? {}) as Record<string, unknown>;
-      interpolateConfig(rest, { secrets, input: runInput });
+      interpolateConfig(rest, { secrets, input: runInput, outputs, skippedSteps });
     } catch (err) {
       const message = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
       await pool.query(
@@ -1825,6 +1880,12 @@ export async function executeBranch(opts: {
   for (const o of orows) {
     outputs.set(o.step_id as string, o.output as unknown);
   }
+  const { rows: skrows } = await pool.query(
+    `SELECT step_id FROM step_executions
+     WHERE run_id = $1 AND status = 'skipped'`,
+    [runId],
+  );
+  const skippedSteps = new Set(skrows.map((r) => r.step_id as string));
   // The run deadline bounds branch steps too: load it from the run row.
   const { rows: drows } = await pool.query(
     `SELECT deadline_at, workflow_id, status, input FROM workflow_runs WHERE id = $1`,
@@ -1849,6 +1910,7 @@ export async function executeBranch(opts: {
         steps[j],
         branchLedgerIndex(stepIndex, branchIndex, j),
         outputs,
+        skippedSteps,
         true,
         runDeadline,
         secrets,
@@ -1945,6 +2007,7 @@ async function runWaitStep(
   stepIndex: number,
   step: StepDefinition,
   outputs: Map<string, unknown>,
+  skippedSteps: Set<string>,
   deadline: number | undefined,
   deadlineLabel: string | undefined,
   isBranch: boolean,
@@ -1977,7 +2040,7 @@ async function runWaitStep(
   // After the elapsed check above, so a completed wait is never re-judged
   // on resume.
   try {
-    interpolateConfig(step.config, { secrets, input: runInput });
+    interpolateConfig(step.config, { secrets, input: runInput, outputs, skippedSteps });
   } catch (err) {
     const message = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
     await pool.query(
