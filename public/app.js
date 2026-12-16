@@ -18,7 +18,12 @@ const state = {
   // it reaches failures older than the 20 newest runs. runSeq drops a
   // slower earlier fetch (a tick, or the previous workflow) resolving
   // after the filter or selection changed.
-  runStatus: '', runSeq: 0, secretSeq: 0,
+  runStatus: '', runSeq: 0, secretSeq: 0, metricsSeq: 0,
+  // Last rendered metrics rows and selection, so an unchanged tick
+  // skips the rebuild: rebuilding under a finger or a held Space key
+  // destroys the pressed button before release and eats the tap.
+  metricsRowsKey: null, metricsSelected: undefined,
+  metricsPressed: false, metricsPending: false,
   // Run ids with a cancel or re-run request in flight. The 5s tick
   // rebuilds the list and detail, so disabling only the clicked button
   // would hand back a fresh enabled one mid-request, and the list and
@@ -165,6 +170,10 @@ async function refreshWorkflows() {
     }
   }
   state.workflows = all;
+  // A rename (API-only today) must reach the Runs title too, or it
+  // keeps the name the workflow had when it was selected.
+  const selected = all.find((w) => w.id === state.selectedWf);
+  if (selected) $('runsTitle').textContent = `Runs: ${wfLabel(selected)}`;
   const wfs = shown ?? all;
   const el = $('workflowList');
   if (all.length === 0) {
@@ -227,7 +236,16 @@ async function selectWorkflow(wfId) {
   state.detailKey = null;
   $('detailCard').hidden = true;
   const wf = state.workflows.find((w) => w.id === wfId);
-  $('runsTitle').textContent = wf ? `Runs: ${wf.name}` : 'Runs';
+  // wfLabel, not the bare name: two same-named workflows must not land
+  // on identical Runs titles.
+  $('runsTitle').textContent = wf ? `Runs: ${wfLabel(wf)}` : 'Runs';
+  // Move the Metrics highlight now, not at the next tick: selection
+  // from the list, dead letters, or create would otherwise leave
+  // Metrics pointing at the previous workflow for up to 5s.
+  document.querySelectorAll('#metricsList tr[data-wf]').forEach((tr) => {
+    tr.classList.toggle('selected', tr.dataset.wf === wfId);
+  });
+  state.metricsSelected = wfId;
   $('runStatus').disabled = false;
   $('secretsCard').hidden = false;
   // Clear the previous workflow's secrets at once: leaving them up
@@ -619,6 +637,7 @@ async function refreshDead(force = false) {
     row.addEventListener('click', async (e) => {
       if (e.target.closest('.replayBtn')) return;
       clearRunStatus();
+      clearWfFilter();
       await selectWorkflow(row.dataset.wf);
       await selectRun(row.dataset.run);
       $('detailCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -670,29 +689,120 @@ async function refreshDead(force = false) {
   });
 }
 
+// Metrics is where a bad night is spotted, so every number there is a
+// door to the runs behind it: the name and the Runs count open the
+// workflow unfiltered, Failed and Cancelled land with that status
+// filter preset (the SQL filter from ADR-021 reaches failures buried
+// under newer successes). A zero count is plain text, not a door to an
+// empty list.
+async function openMetricsRuns(wfId, status) {
+  state.runStatus = status;
+  $('runStatus').value = status;
+  clearWfFilter();
+  await selectWorkflow(wfId);
+  // On a phone Metrics sits far below Runs, so the tap would otherwise
+  // change a list the operator cannot see. Scroll unless the Runs
+  // header (title plus filter) is fully in view: a sliver of card at
+  // the edge still hides the list the tap just changed. On desktop the
+  // header is in view and a jump would lose the operator's place.
+  const card = $('runsCard');
+  const head = card.querySelector('.runs-head').getBoundingClientRect();
+  // 62px is the sticky page header: a Runs header tucked under it is
+  // not in view even though its coordinates are on screen.
+  if (head.top < 62 || head.bottom > window.innerHeight) {
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // Focus follows the scroll: leaving it on the Metrics door means
+    // the next Tab yanks the viewport back to Metrics, and a screen
+    // reader never arrives at the list it asked for.
+    $('runsTitle').focus({ preventScroll: true });
+  }
+}
+
 async function refreshMetrics() {
+  const seq = ++state.metricsSeq;
   const metrics = await api('/metrics');
+  if (seq !== state.metricsSeq) return;
   const el = $('metricsList');
   const fmtMs = (ms) => fmtDuration(ms) || '-';
   const rows = metrics.workflows.filter((w) => w.runs > 0);
+  // Skip an unchanged rebuild, the detailKey pattern from the run
+  // detail: the tick rebuilding under a finger or a held Space key
+  // destroys the pressed button before release and the tap is lost.
+  // The label is in the key because duplicate-name labels depend on
+  // the workflow list, not just the metrics payload.
+  const rowsKey = JSON.stringify(rows.map((w) => [
+    w.workflowId, wfLabel({ id: w.workflowId, name: w.workflowName }),
+    w.runs, w.failed, w.cancelled ?? 0,
+    Number.isFinite(w.failureRate) ? Math.round(w.failureRate * 100) : 0,
+    fmtMs(w.avgDurationMs), fmtMs(w.p95DurationMs),
+  ]));
+  if (rowsKey === state.metricsRowsKey && state.selectedWf === state.metricsSelected) return;
+  // A rebuild mid-press destroys the pressed door before release and
+  // eats the tap, the same defect the unchanged-skip fixed for quiet
+  // ticks. On a busy system numbers move on many ticks, so defer the
+  // rebuild until the pointer or Space key comes up.
+  if (state.metricsPressed) {
+    state.metricsPending = true;
+    return;
+  }
+  state.metricsRowsKey = rowsKey;
+  state.metricsSelected = state.selectedWf;
+  // The tick rebuilds this table when numbers move. If keyboard focus
+  // sits on a metrics button, remember which one and hand focus back
+  // after the rebuild, or tabbing through Metrics resets to the top
+  // of the page. If that door is gone (count fell to zero, row left),
+  // fall back to the same workflow's name door.
+  const focused = document.activeElement;
+  const focusKey =
+    focused && el.contains(focused) ? focused.dataset.metricsKey : null;
+  const countBtn = (w, status, text, label, cls = '') =>
+    `<button class="metric-link metric-count ${cls}" data-metrics-key="${esc(w.workflowId)}:${status || 'all'}" data-wf="${esc(w.workflowId)}" data-status="${status}" aria-label="${esc(label)}">${esc(text)}</button>`;
   el.innerHTML =
     rows.length === 0
       ? '<p class="empty">No runs yet.</p>'
-      : `<div class="table-wrap"><table class="metrics-table">
-        <tr><th>Workflow</th><th>Runs</th><th>Failed</th><th>Cancelled</th><th class="col-avg">Avg</th><th>p95</th></tr>
+      : `<table class="metrics-table">
+        <tr><th>Workflow</th><th class="num">Runs</th><th class="num">Failed</th><th class="num"><span class="col-full">Cancelled</span><span class="col-short">Canc.</span></th><th class="num col-avg">Avg</th><th class="num">p95</th></tr>
         ${rows
-          .map(
-            (w) => `<tr>
-              <td>${esc(w.workflowName)}</td>
-              <td>${esc(w.runs)}</td>
-              <td class="col-failed">${esc(w.failed)} (${Math.round(w.failureRate * 100)}%)</td>
-              <td>${esc(w.cancelled ?? 0)}</td>
-              <td class="col-avg">${fmtMs(w.avgDurationMs)}</td>
-              <td>${fmtMs(w.p95DurationMs)}</td>
-            </tr>`,
-          )
+          .map((w) => {
+            // Names are not unique: the same short-id label the
+            // dead-letter filter uses, so two same-named rows never
+            // read identically while opening different workflows.
+            const label = wfLabel({ id: w.workflowId, name: w.workflowName });
+            const cancelled = w.cancelled ?? 0;
+            const rate = Number.isFinite(w.failureRate) ? Math.round(w.failureRate * 100) : 0;
+            return `<tr data-wf="${esc(w.workflowId)}"${state.selectedWf === w.workflowId ? ' class="selected"' : ''}>
+              <td><button class="metric-link metric-name" data-metrics-key="${esc(w.workflowId)}:name" data-wf="${esc(w.workflowId)}" data-status="" aria-label="${esc(`Show runs for ${label}`)}">${esc(label)}</button></td>
+              <td class="num">${countBtn(w, '', w.runs, `Show all ${w.runs} runs for ${label}`)}</td>
+              <td class="num col-failed">${w.failed > 0 ? countBtn(w, 'failed', `${w.failed} (${rate}%)`, `Show ${w.failed} failed runs for ${label}`, 'metric-failed') : `${esc(w.failed)} (${rate}%)`}</td>
+              <td class="num">${cancelled > 0 ? countBtn(w, 'cancelled', cancelled, `Show ${cancelled} cancelled runs for ${label}`) : esc(cancelled)}</td>
+              <td class="num col-avg">${fmtMs(w.avgDurationMs)}</td>
+              <td class="num">${fmtMs(w.p95DurationMs)}</td>
+            </tr>`;
+          })
           .join('')}
-      </table></div>`;
+      </table>`;
+  el.querySelectorAll('.metric-link').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      openMetricsRuns(btn.dataset.wf, btn.dataset.status).catch(() => {});
+    });
+  });
+  if (focusKey) {
+    const target =
+      el.querySelector(`[data-metrics-key="${CSS.escape(focusKey)}"]`) ??
+      el.querySelector(`[data-metrics-key="${CSS.escape(focusKey.split(':')[0] + ':name')}"]`);
+    target?.focus({ preventScroll: true });
+  }
+}
+
+// Landing on a workflow (create, metrics door, dead-letter row) must
+// show it selected in the list: a search or trigger filter that hides
+// it would leave the Runs card pointing at a workflow the list does
+// not show.
+function clearWfFilter() {
+  state.wfSearch = '';
+  state.wfTrigger = '';
+  $('wfSearch').value = '';
+  $('wfTrigger').value = '';
 }
 
 async function createWorkflow() {
@@ -712,12 +822,7 @@ async function createWorkflow() {
     });
     $('wfName').value = '';
     $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
-    // Clear any search/filter, or the workflow just created could be
-    // filtered out of the list it should appear in.
-    state.wfSearch = '';
-    state.wfTrigger = '';
-    $('wfSearch').value = '';
-    $('wfTrigger').value = '';
+    clearWfFilter();
     // Same for the run filter: a new workflow has no runs, and "No
     // failed runs" is the wrong first thing to read about it.
     clearRunStatus();
@@ -758,6 +863,30 @@ $('runStatus').addEventListener('change', (e) => {
   state.runStatus = e.target.value;
   refreshRuns().catch(() => {});
 });
+// Track a press on a metrics door so refreshMetrics can defer a
+// rebuild until release. Release re-runs the refresh; the fetch
+// resolves after the click dispatch, so the tap lands first.
+{
+  const el = $('metricsList');
+  const release = () => {
+    if (!state.metricsPressed) return;
+    state.metricsPressed = false;
+    if (state.metricsPending) {
+      state.metricsPending = false;
+      refreshMetrics().catch(() => {});
+    }
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.metric-link')) state.metricsPressed = true;
+  });
+  el.addEventListener('keydown', (e) => {
+    if (e.key === ' ' && e.target.closest?.('.metric-link')) state.metricsPressed = true;
+  });
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
+  window.addEventListener('keyup', (e) => { if (e.key === ' ') release(); });
+  window.addEventListener('blur', release);
+}
 $('createBtn').addEventListener('click', createWorkflow);
 $('saveSecretBtn').addEventListener('click', saveSecret);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);

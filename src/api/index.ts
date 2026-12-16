@@ -625,7 +625,7 @@ app.get('/metrics', handle(async (req, res) => {
      LEFT JOIN run_events e ON e.workflow_id = w.id
      ${where}
      GROUP BY w.id, w.name
-     ORDER BY w.name`,
+     ORDER BY w.name, w.id`,
     params,
   );
   const dwhere = workflowId

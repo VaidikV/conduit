@@ -52,7 +52,10 @@
     gap: 20px;
     align-items: start;
   }
-  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+  /* Single column until 1100px: in the two-column band below that the
+     Metrics table squeezes to under 300px and six columns cannot fit,
+     headers clip and durations collide. */
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
   main > div { min-width: 0; }
   section.card {
     min-width: 0;
@@ -134,7 +137,7 @@
   .wf-filter input { flex: 1; min-width: 0; margin-bottom: 0; min-height: 44px; }
   .wf-count { color: var(--muted); font-size: 13px; margin: 0; padding: 2px 8px 6px; }
   .runs-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
-  .runs-head h2 { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .runs-head h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   select.wf-trigger, select.run-status {
     font: inherit;
     font-size: 13px;
@@ -177,16 +180,74 @@
   .empty { color: var(--muted); font-size: 14px; padding: 8px; }
   .hint { color: var(--muted); font-size: 13px; margin: 0 0 10px; padding: 0; }
   .hint .mono { white-space: nowrap; }
-  .metrics-table { table-layout: fixed; }
-  .metrics-table th { font-size: 11px; letter-spacing: 0; }
-  .metrics-table td, .metrics-table th { padding: 8px 4px; }
-  .metrics-table th:nth-child(1) { width: 30%; }
-  .metrics-table th:nth-child(2) { width: 10%; }
-  .metrics-table th:nth-child(3) { width: 15%; }
-  .metrics-table th:nth-child(4) { width: 19%; }
-  .metrics-table th:nth-child(5) { width: 12%; }
-  .metrics-table th:nth-child(6) { width: 14%; }
-  .metrics-table td:first-child { overflow-wrap: anywhere; }
+  .metrics-table { table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+  .metrics-table th { font-size: 10px; letter-spacing: 0; }
+  /* Header stays put while the table scrolls under the sticky page
+     header, so numbers mid-table still have names. */
+  .metrics-table th {
+    position: sticky; top: 62px; background: var(--card); z-index: 1;
+  }
+  .metrics-table td, .metrics-table th { padding: 4px; vertical-align: middle; }
+  .metrics-table th:nth-child(1) { width: 21%; }
+  .metrics-table th:nth-child(2) { width: 14%; }
+  .metrics-table th:nth-child(3) { width: 19%; }
+  .metrics-table th:nth-child(4) { width: 15%; }
+  .metrics-table th:nth-child(5) { width: 15%; }
+  .metrics-table th:nth-child(6) { width: 16%; }
+  /* Durations never stack: "1m 28s" on two lines reads as two numbers. */
+  .metrics-table td.col-avg, .metrics-table td:last-child { white-space: nowrap; }
+  .metrics-table .col-full { display: none; }
+  @media (min-width: 561px) and (max-width: 1100px) {
+    .metrics-table .col-full { display: inline; }
+    .metrics-table .col-short { display: none; }
+  }
+  .metrics-table .num { text-align: right; }
+  /* The name wraps instead of clipping: a clipped name reads as part
+     of the Runs count beside it, and the short id that tells two
+     same-named workflows apart would be the first thing cut. */
+  .metrics-table td:first-child {
+    overflow-wrap: anywhere; white-space: normal; overflow: visible;
+  }
+  .metrics-table tr.selected td { background: #dceeff; }
+  /* Metrics numbers are doors to the runs behind them. Hierarchy over
+     link soup: the name and counts read as text, a nonzero Failed
+     reads red because it is bad news, and hover underlines the door.
+     The button is a 44px touch target whose negative margin stops at
+     the cell padding, so it never steals a strip of the row above or
+     below, and count doors are at least 44px wide, not one digit. */
+  button.metric-link {
+    background: none; border: none; color: var(--text);
+    font: inherit; text-align: right; white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 0 2px; margin: -4px 0; min-height: 44px; width: 100%;
+    display: flex; align-items: center; justify-content: flex-end;
+    cursor: pointer;
+    /* Faint underline: the door affordance, since phone has no hover.
+       Zero counts stay plain text with no underline, no door. */
+    text-decoration: underline; text-decoration-color: #c7c7cc;
+    text-underline-offset: 3px;
+  }
+  button.metric-link:hover { text-decoration: underline; }
+  button.metric-link.metric-name {
+    font-weight: 500; text-align: left; justify-content: flex-start;
+    display: flex; width: 100%;
+  }
+  /* Count doors carry a faint pill the size of the cell, so the tap
+     target reads at its real size, not digit size. The transparent
+     border keeps the pill inside the 44px target. */
+  button.metric-link.metric-count {
+    background: #f0f0f2; background-clip: padding-box;
+    border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+    border-radius: 10px; padding: 0 4px;
+    width: auto; min-width: 44px; max-width: 100%;
+    display: inline-flex; justify-content: center;
+    text-decoration: none;
+  }
+  button.metric-link.metric-failed { color: var(--red); font-weight: 600; text-decoration-color: #f3c2c6; }
+  button.metric-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .runs-head h2:focus { outline: none; }
+  /* Landing scroll stops below the sticky page header, not under it. */
+  #runsCard { scroll-margin-top: 74px; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
   td, th { text-align: left; padding: 8px 6px; border-top: 1px solid var(--border); vertical-align: top; }
@@ -222,11 +283,15 @@
     td, th { padding: 7px 4px; }
     th { letter-spacing: 0; font-size: 11px; }
     td:first-child { max-width: 140px; }
-    .metrics-table { table-layout: fixed; }
-    .metrics-table th:nth-child(1) { width: 26%; }
-    .metrics-table th:nth-child(2) { width: 12%; }
-    .metrics-table th:nth-child(3) { width: 18%; }
-    .metrics-table th:nth-child(4) { width: 26%; }
+    .metrics-table { table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+    .metrics-table th { font-size: 9px; }
+    button.metric-link.metric-count { padding: 0 3px; }
+    .metrics-table td, .metrics-table th { padding: 4px 3px; }
+    .metrics-table { font-size: 13px; }
+    .metrics-table th:nth-child(1) { width: 22%; }
+    .metrics-table th:nth-child(2) { width: 18%; }
+    .metrics-table th:nth-child(3) { width: 25%; }
+    .metrics-table th:nth-child(4) { width: 17%; }
     .metrics-table th:nth-child(6) { width: 18%; }
     .col-avg { display: none; }
     .pill { font-size: 11px; padding: 2px 6px; }
@@ -283,9 +348,9 @@
     </section>
   </div>
   <div>
-    <section class="card">
+    <section class="card" id="runsCard">
       <div class="runs-head">
-        <h2 id="runsTitle">Runs</h2>
+        <h2 id="runsTitle" tabindex="-1">Runs</h2>
         <select id="runStatus" class="run-status" aria-label="Filter runs by status" disabled>
           <option value="">All statuses</option>
           <option value="running">Running</option>
