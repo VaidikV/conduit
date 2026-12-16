@@ -79,6 +79,18 @@
   .row .name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row .sub { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
   .row .sub .keep { white-space: nowrap; }
+  /* Run row segments wrap as units on narrow screens. The separator
+     trails its segment, so a wrapped line never starts with a dot. */
+  .row .sub.segs { display: flex; flex-wrap: wrap; column-gap: 6px; }
+  .row .sub .seg { white-space: nowrap; }
+  .row .sub .seg:not(:last-child)::after { content: "\00B7"; margin-left: 6px; }
+  .row .sub .seg-deadline { white-space: normal; }
+  @media (max-width: 560px) {
+    .row .sub .seg-deadline { flex-basis: 100%; }
+    /* Stacked segments need no separators; dots only read clean when
+       the whole line sits on one line, as on desktop. */
+    .row .sub .seg:not(:last-child)::after { content: none; }
+  }
   .row .grow { flex: 1; min-width: 0; }
   button {
     font: inherit;
@@ -121,7 +133,9 @@
   .wf-filter { display: flex; gap: 8px; margin-bottom: 8px; }
   .wf-filter input { flex: 1; min-width: 0; margin-bottom: 0; min-height: 44px; }
   .wf-count { color: var(--muted); font-size: 13px; margin: 0; padding: 2px 8px 6px; }
-  select.wf-trigger {
+  .runs-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  .runs-head h2 { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  select.wf-trigger, select.run-status {
     font: inherit;
     font-size: 13px;
     flex: none;
@@ -217,7 +231,6 @@
     .col-avg { display: none; }
     .pill { font-size: 11px; padding: 2px 6px; }
     .cancel-slot { width: 72px; }
-    #runList .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .steps-table { table-layout: fixed; }
     .steps-table th:nth-child(1) { width: 24%; }
     .steps-table th:nth-child(2) { width: 30%; }
@@ -271,7 +284,16 @@
   </div>
   <div>
     <section class="card">
-      <h2 id="runsTitle">Runs</h2>
+      <div class="runs-head">
+        <h2 id="runsTitle">Runs</h2>
+        <select id="runStatus" class="run-status" aria-label="Filter runs by status" disabled>
+          <option value="">All statuses</option>
+          <option value="running">Running</option>
+          <option value="succeeded">Succeeded</option>
+          <option value="failed">Failed</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
+      </div>
       <div id="runList"><p class="empty">Select a workflow to see its runs.</p></div>
     </section>
     <section class="card" id="detailCard" hidden>

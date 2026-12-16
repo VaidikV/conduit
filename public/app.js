@@ -14,6 +14,11 @@ const state = {
   // renders. wfSeq drops a slower earlier fetch resolving after a
   // newer keystroke, so the list never shows a stale search.
   wfSearch: '', wfTrigger: '', wfSeq: 0,
+  // Run status filter. The filter applies in SQL before the LIMIT, so
+  // it reaches failures older than the 20 newest runs. runSeq drops a
+  // slower earlier fetch (a tick, or the previous workflow) resolving
+  // after the filter or selection changed.
+  runStatus: '', runSeq: 0, secretSeq: 0,
   // Run ids with a cancel or re-run request in flight. The 5s tick
   // rebuilds the list and detail, so disabling only the clicked button
   // would hand back a fresh enabled one mid-request, and the list and
@@ -83,6 +88,25 @@ function fmtTimeShort(s) {
   return new Date(s).toLocaleString(undefined, {
     month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
   });
+}
+
+// Run durations read at a glance: 850ms, 1.2s, 45s, 3m 5s, 2h 10m.
+// The API computes duration_ms on the database clock (elapsed so far
+// for a running run), so this only formats. Null hides the segment.
+function fmtDuration(ms) {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return `${Math.min(999, Math.round(ms))}ms`;
+  const s = ms / 1000;
+  if (s < 9.95) return `${s.toFixed(1)}s`;
+  // Round once to whole seconds, so 59.6s reads 1m 0s, never 60s or
+  // 1m 60s from rounding each unit on its own.
+  const total = Math.round(s);
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  if (m < 60) return `${m}m ${total - m * 60}s`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m - h * 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
 }
 
 // "America/Los_Angeles" reads like raw config in the UI; show the city.
@@ -186,6 +210,7 @@ async function refreshWorkflows() {
       btn.disabled = true;
       try {
         await api(`/workflows/${btn.dataset.wf}/run`, { method: 'POST', body: '{}' });
+        clearRunStatus();
         selectWorkflow(btn.dataset.wf);
       } catch (err) {
         alert(err.message);
@@ -203,16 +228,42 @@ async function selectWorkflow(wfId) {
   $('detailCard').hidden = true;
   const wf = state.workflows.find((w) => w.id === wfId);
   $('runsTitle').textContent = wf ? `Runs: ${wf.name}` : 'Runs';
+  $('runStatus').disabled = false;
   $('secretsCard').hidden = false;
-  await refreshSecrets();
-  await refreshRuns();
+  // Clear the previous workflow's secrets at once: leaving them up
+  // during the load keeps live Delete buttons under the new title.
+  $('secretList').innerHTML = '';
+  $('secretError').textContent = '';
+  // Secrets and runs load independently: a secrets failure must not
+  // leave the previous workflow's runs under the new title.
+  await Promise.all([
+    refreshSecrets().catch(() => {}),
+    refreshRuns().catch(() => {}),
+  ]);
   refreshWorkflows().catch(() => {});
 }
 
 async function refreshSecrets() {
   if (!state.selectedWf) return;
+  // Capture the workflow: a slow fetch for the previous selection must
+  // not render its secrets (with live Delete buttons) under the new
+  // one, where the delete would act on the wrong workflow.
+  const wfId = state.selectedWf;
+  // Sequence too, not just the workflow: switching away and back
+  // starts a second fetch for the same workflow, and the first slow
+  // one must not overwrite the fresh list (or its error) when it lands.
+  const seq = ++state.secretSeq;
   $('secretError').textContent = '';
-  const secrets = await api(`/workflows/${state.selectedWf}/secrets`);
+  let secrets;
+  try {
+    secrets = await api(`/workflows/${wfId}/secrets`);
+  } catch (err) {
+    if (seq === state.secretSeq && state.selectedWf === wfId) {
+      $('secretError').textContent = err.message;
+    }
+    throw err;
+  }
+  if (seq !== state.secretSeq || state.selectedWf !== wfId) return;
   const el = $('secretList');
   el.innerHTML =
     secrets.length === 0
@@ -229,29 +280,40 @@ async function refreshSecrets() {
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       try {
-        await api(`/workflows/${state.selectedWf}/secrets/${encodeURIComponent(btn.dataset.name)}`, { method: 'DELETE' });
+        await api(`/workflows/${wfId}/secrets/${encodeURIComponent(btn.dataset.name)}`, { method: 'DELETE' });
         await refreshSecrets();
       } catch (err) {
-        $('secretError').textContent = err.message;
+        // A slow delete failing after a switch must not error under
+        // the workflow now selected.
+        if (state.selectedWf === wfId) $('secretError').textContent = err.message;
+        btn.disabled = false;
       }
     });
   });
 }
 
 async function saveSecret() {
+  // Capture the workflow, like the delete handler: a slow save landing
+  // after a switch must not clear inputs typed for the new workflow,
+  // refresh its list, or error under its title.
+  const wfId = state.selectedWf;
   $('secretError').textContent = '';
   const name = $('secretName').value.trim();
   const value = $('secretValue').value;
   try {
-    await api(`/workflows/${state.selectedWf}/secrets`, {
+    await api(`/workflows/${wfId}/secrets`, {
       method: 'POST',
       body: JSON.stringify({ name, value }),
     });
-    $('secretName').value = '';
-    $('secretValue').value = '';
+    if (state.selectedWf !== wfId) return;
+    // Clear only what was submitted: inputs typed while the save was
+    // in flight (or after hopping away and back) are the next secret,
+    // not this one, and must survive the save landing.
+    if ($('secretName').value.trim() === name) $('secretName').value = '';
+    if ($('secretValue').value === value) $('secretValue').value = '';
     await refreshSecrets();
   } catch (err) {
-    $('secretError').textContent = err.message;
+    if (state.selectedWf === wfId) $('secretError').textContent = err.message;
   }
 }
 
@@ -306,6 +368,7 @@ async function rerunRun(runId, btn) {
   // Refresh errors are not re-run errors: the fresh run exists either
   // way, and an alert here would invite a duplicate re-run.
   if (created) {
+    clearRunStatus();
     await refreshRuns().catch(() => {});
     await selectRun(created.runId).catch(() => {});
   }
@@ -321,20 +384,47 @@ function cappedJson(value) {
     : text;
 }
 
+// Starting a run, re-running, or opening a specific run from the dead
+// letters must land on a list that can show that run: a filter set to
+// Failed would hide the fresh running run the operator just asked for.
+function clearRunStatus() {
+  state.runStatus = '';
+  $('runStatus').value = '';
+}
+
 async function refreshRuns() {
   if (!state.selectedWf) return;
-  const runs = await api(`/workflows/${state.selectedWf}/runs`);
+  const seq = ++state.runSeq;
+  const wfId = state.selectedWf;
+  const status = state.runStatus;
+  let runs;
+  try {
+    runs = await api(
+      `/workflows/${wfId}/runs${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+    );
+  } catch (err) {
+    // A failed fetch must not leave the previous slice under the new
+    // filter or workflow title, reading as if it matched. Say so; the
+    // tick retries every 5s.
+    if (seq === state.runSeq && state.selectedWf === wfId && state.runStatus === status) {
+      $('runList').innerHTML = '<p class="empty">Could not load runs. Retrying.</p>';
+    }
+    throw err;
+  }
+  if (seq !== state.runSeq || state.selectedWf !== wfId || state.runStatus !== status) return;
   state.runs = runs;
   const el = $('runList');
   if (runs.length === 0) {
-    el.innerHTML = '<p class="empty">No runs yet. Press Run on the workflow.</p>';
+    el.innerHTML = status
+      ? `<p class="empty">No ${esc(status)} runs.</p>`
+      : '<p class="empty">No runs yet. Press Run on the workflow.</p>';
     return;
   }
   el.innerHTML = runs
     .map(
       (r) => `<div class="row ${state.selectedRun === r.id ? 'selected' : ''}" data-run="${esc(r.id)}">
         <div class="grow">
-          <div class="sub">${esc(triggerLabel(r.trigger))} &middot; <span class="keep">${fmtTimeShort(r.started_at)}</span>${r.deadline_at ? ' &middot; deadline <span class="keep">' + fmtTimeShort(r.deadline_at) + '</span>' : ''}</div>
+          <div class="sub segs"><span class="seg">${esc(triggerLabel(r.trigger))}</span><span class="seg">${fmtTimeShort(r.started_at)}</span>${fmtDuration(r.duration_ms) ? '<span class="seg">' + fmtDuration(r.duration_ms) + '</span>' : ''}${r.deadline_at ? '<span class="seg seg-deadline">deadline ' + fmtTimeShort(r.deadline_at) + '</span>' : ''}</div>
         </div>
         ${pill(r.status)}
         <span class="cancel-slot">${r.status === 'running' ? `<button class="ghost danger cancelBtn" data-run="${esc(r.id)}"${state.cancelling.has(r.id) ? ' disabled' : ''}>Cancel</button>` : `<button class="ghost rerunBtn" data-run="${esc(r.id)}"${state.rerunning.has(r.id) ? ' disabled' : ''}>Re-run</button>`}</span>
@@ -365,7 +455,7 @@ async function selectRun(runId) {
   state.selectedRun = runId;
   $('detailCard').hidden = false;
   await refreshRunDetail();
-  refreshRuns();
+  refreshRuns().catch(() => {});
 }
 
 async function refreshRunDetail() {
@@ -528,6 +618,7 @@ async function refreshDead(force = false) {
   el.querySelectorAll('.row[data-run]').forEach((row) => {
     row.addEventListener('click', async (e) => {
       if (e.target.closest('.replayBtn')) return;
+      clearRunStatus();
       await selectWorkflow(row.dataset.wf);
       await selectRun(row.dataset.run);
       $('detailCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -582,8 +673,7 @@ async function refreshDead(force = false) {
 async function refreshMetrics() {
   const metrics = await api('/metrics');
   const el = $('metricsList');
-  const fmtMs = (ms) =>
-    ms === null || ms === undefined ? '-' : ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+  const fmtMs = (ms) => fmtDuration(ms) || '-';
   const rows = metrics.workflows.filter((w) => w.runs > 0);
   el.innerHTML =
     rows.length === 0
@@ -628,6 +718,9 @@ async function createWorkflow() {
     state.wfTrigger = '';
     $('wfSearch').value = '';
     $('wfTrigger').value = '';
+    // Same for the run filter: a new workflow has no runs, and "No
+    // failed runs" is the wrong first thing to read about it.
+    clearRunStatus();
     // A webhook workflow's secret is shown once, at creation.
     if (wf.webhook_secret) {
       $('webhookUrl').textContent = `${location.origin}/workflows/${wf.id}/trigger`;
@@ -660,6 +753,10 @@ $('wfSearch').addEventListener('keydown', (e) => {
 $('wfTrigger').addEventListener('change', (e) => {
   state.wfTrigger = e.target.value;
   refreshWorkflows().catch(() => {});
+});
+$('runStatus').addEventListener('change', (e) => {
+  state.runStatus = e.target.value;
+  refreshRuns().catch(() => {});
 });
 $('createBtn').addEventListener('click', createWorkflow);
 $('saveSecretBtn').addEventListener('click', saveSecret);

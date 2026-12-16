@@ -683,18 +683,62 @@ app.get('/metrics', handle(async (req, res) => {
   });
 }));
 
+// Run status filter (phase 4, item 13): the run list shows the 20 most
+// recent runs, so a failure older than 20 newer runs was unreachable
+// from the list. ?status= narrows in SQL, before the LIMIT, so it
+// returns the 20 most recent runs of that status however deep they
+// sit. Filtering the fetched page in the UI would only ever hide rows,
+// never reveal older ones. Strict like GET /workflows: an unknown
+// parameter, a repeated status, or a status outside the run lifecycle
+// is a 400, because a typo silently ignored would list everything when
+// the operator asked for the failures. Each row also carries
+// duration_ms, computed on the database clock so browser clock skew
+// cannot make it negative: finished minus started for a finished run,
+// elapsed so far for a running one, null for a finished run with no
+// finished_at (a legacy row must not grow a fake duration forever).
+const RUN_STATUSES = ['running', 'succeeded', 'failed', 'cancelled'];
+// Shared by the run list and the run detail, so the two never disagree
+// about how long a run took.
+const RUN_DURATION_SQL = `CASE
+         WHEN status = 'running'
+           THEN GREATEST(0, ROUND(EXTRACT(EPOCH FROM (now() - started_at)) * 1000))::bigint
+         WHEN finished_at IS NOT NULL
+           THEN GREATEST(0, ROUND(EXTRACT(EPOCH FROM (finished_at - started_at)) * 1000))::bigint
+       END AS duration_ms`;
 app.get('/workflows/:id/runs', handle(async (req, res) => {
-  const unknown = unknownQueryParam(req, []);
+  const unknown = unknownQueryParam(req, ['status']);
   if (unknown !== null) {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
+  if (
+    req.query.status !== undefined &&
+    (typeof req.query.status !== 'string' ||
+      !RUN_STATUSES.includes(req.query.status))
+  ) {
+    res.status(400).json({
+      error: 'status must be running, succeeded, failed, or cancelled',
+    });
+    return;
+  }
+  const status = typeof req.query.status === 'string' ? req.query.status : null;
   const { rows } = await pool.query(
-    `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at, rerun_of
-     FROM workflow_runs WHERE workflow_id = $1 ORDER BY started_at DESC LIMIT 20`,
-    [req.params.id],
+    `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at, rerun_of,
+       ${RUN_DURATION_SQL}
+     FROM workflow_runs
+     WHERE workflow_id = $1 AND ($2::text IS NULL OR status = $2)
+     ORDER BY started_at DESC, id DESC LIMIT 20`,
+    [req.params.id, status],
   );
-  res.json(rows);
+  // duration_ms is a bigint in SQL (a run can wait past the int range
+  // of milliseconds), which pg hands back as a string. Numbers are
+  // exact here for any plausible duration, so convert at the edge.
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      duration_ms: r.duration_ms === null ? null : Number(r.duration_ms),
+    })),
+  );
 }));
 
 app.get('/runs/:id', handle(async (req, res) => {
@@ -703,9 +747,10 @@ app.get('/runs/:id', handle(async (req, res) => {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
-  const { rows } = await pool.query('SELECT * FROM workflow_runs WHERE id = $1', [
-    req.params.id,
-  ]);
+  const { rows } = await pool.query(
+    `SELECT *, ${RUN_DURATION_SQL} FROM workflow_runs WHERE id = $1`,
+    [req.params.id],
+  );
   if (rows.length === 0) {
     res.status(404).json({ error: 'run not found' });
     return;
@@ -716,7 +761,11 @@ app.get('/runs/:id', handle(async (req, res) => {
      FROM step_executions WHERE run_id = $1 ORDER BY step_index`,
     [req.params.id],
   );
-  res.json({ ...rows[0], steps: steps.rows });
+  res.json({
+    ...rows[0],
+    duration_ms: rows[0].duration_ms === null ? null : Number(rows[0].duration_ms),
+    steps: steps.rows,
+  });
 }));
 
 // Run cancellation (phase 4, item 8): stop a queued or running run and
