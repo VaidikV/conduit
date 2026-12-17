@@ -25,7 +25,7 @@ A self-hosted workflow automation engine, built from scratch to learn systems en
 - **No double runs.** The scheduler claims each cron tick atomically, so two schedulers never fire the same tick twice, and missed ticks do not backfill.
 - **Run cancellation.** `POST /runs/:id/cancel` stops a queued or running run and every job that belongs to it: queued, wait-parked, and parallel branch jobs never start, an in-flight step aborts within about half a second, and steps that already finished keep their receipts. Cancelled is its own terminal state in metrics, never a failure, and dead jobs of a cancelled run cannot be replayed back to life.
 - **Re-run a finished run.** `POST /runs/:id/rerun` starts a fresh run of the same workflow with the same input, recorded on the run row, using the current definition: fix the workflow, then re-run the exact run that failed. Every step fires again with new idempotency keys, unlike dead-letter replay, which resumes the original run from its ledger. The new run points back at the original (`rerun_of`), and a running run cannot be re-run, cancel it first or wait.
-- **A control plane.** The API serves a single-page UI: search and filter workflows by name and trigger, filter runs by status, create one, run it, watch steps live, cancel a running run, re-run a finished one, and replay dead jobs.
+- **A control plane.** The API serves a single-page UI: search and filter workflows by name and trigger, filter runs by status, page back through run history, create one, run it, watch steps live, cancel a running run, re-run a finished one, and replay dead jobs.
 
 ![Conduit control plane on phone](docs/screenshots/ui-phone.png)
 
@@ -100,7 +100,7 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `PATCH /workflows/:id` | Update name, definition, or webhook secret (definition is validated; a stored secret is never returned, only a newly set one) |
 | `POST /workflows/:id/run` | Start a run, returns `runId` |
 | `POST /workflows/:id/trigger` | Start a webhook-triggered run (bearer secret or HMAC signature, deduped by event id) |
-| `GET /workflows/:id/runs` | Recent runs for a workflow, newest first, with `duration_ms` (`?status=running\|succeeded\|failed\|cancelled` narrows before the 20-run page, so older failures stay reachable; unknown parameters are a 400) |
+| `GET /workflows/:id/runs` | Recent runs for a workflow, newest first, with `duration_ms` (`?status=running\|succeeded\|failed\|cancelled` narrows before the page, so older failures stay reachable; `?limit=` 1 to 500, default 20, and `?cursor=` from the `X-Next-Cursor` response header page through the whole history; unknown parameters are a 400) |
 | `GET /runs/:id` | Run, with its input and `rerun_of`, plus its step executions |
 | `POST /runs/:id/cancel` | Cancel a queued or running run and all its jobs (already-cancelled is a no-op 200, finished is a 400) |
 | `POST /runs/:id/rerun` | Re-run a finished run: fresh run, same input, current definition (running is a 400) |

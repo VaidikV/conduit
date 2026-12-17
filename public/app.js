@@ -19,6 +19,26 @@ const state = {
   // slower earlier fetch (a tick, or the previous workflow) resolving
   // after the filter or selection changed.
   runStatus: '', runSeq: 0, secretSeq: 0, metricsSeq: 0,
+  // Run list pagination. runDepth is how many runs the list asks for:
+  // 20 at first, 20 more per Show older tap, up to the API limit of
+  // 500. The tick refetches the whole depth in one request, so loaded
+  // older runs survive the 5s refresh with fresh statuses instead of
+  // being wiped back to the first page. runHasMore mirrors the
+  // X-Next-Cursor header: present means older runs exist.
+  runDepth: 20, runHasMore: false, runLoadingMore: false, runMoreError: false,
+  // Lens (workflow plus status) and HTML of the list on screen, so a
+  // failed tick keeps rows that still match the lens instead of
+  // wiping up to 500 loaded runs, and an unchanged tick skips the
+  // rebuild that would eat a tap or drop keyboard focus, the same
+  // treatment Metrics doors got in ADR-022. runLoadSeq owns the
+  // loading flag: only the newest Show older load may clear it.
+  runsLens: null, runHtml: null, runPressed: false, runPending: false,
+  runLoadSeq: 0,
+  // Focus intent captured before an action disables its own button
+  // (disabling the focused button blurs to BODY, so the render that
+  // follows would see no focus to hand back): 'more' for Show older,
+  // a run id for Cancel and Re-run.
+  runFocusIntent: null, detailFocusIntent: null,
   // Last rendered metrics rows and selection, so an unchanged tick
   // skips the rebuild: rebuilding under a finger or a held Space key
   // destroys the pressed button before release and eats the tap.
@@ -60,6 +80,15 @@ async function api(path, opts) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `request failed: ${res.status}`);
   return data;
+}
+
+// Like api(), but also returns the X-Next-Cursor header: the run list
+// body is a bare array, and whether older runs exist rides the header.
+async function apiPage(path) {
+  const res = await fetch(path, { headers: { 'content-type': 'application/json' } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `request failed: ${res.status}`);
+  return { data, nextCursor: res.headers.get('x-next-cursor') };
 }
 
 function pill(status) {
@@ -231,8 +260,16 @@ async function refreshWorkflows() {
 }
 
 async function selectWorkflow(wfId) {
+  // Focus inside the old run list, or already lost by a disabled
+  // button, lands on the Runs title after the switch instead of
+  // dropping to BODY. Focus elsewhere deliberate stays put.
+  const focusWasInRuns = !document.activeElement ||
+    document.activeElement === document.body ||
+    $('runList').contains(document.activeElement);
   state.selectedWf = wfId;
   state.selectedRun = null;
+  state.detailFocusIntent = null;
+  resetRunDepth();
   state.detailKey = null;
   $('detailCard').hidden = true;
   const wf = state.workflows.find((w) => w.id === wfId);
@@ -258,6 +295,10 @@ async function selectWorkflow(wfId) {
     refreshSecrets().catch(() => {}),
     refreshRuns().catch(() => {}),
   ]);
+  if (focusWasInRuns && state.selectedWf === wfId &&
+      (!document.activeElement || document.activeElement === document.body)) {
+    $('runsTitle').focus({ preventScroll: true });
+  }
   refreshWorkflows().catch(() => {});
 }
 
@@ -346,9 +387,36 @@ function setActionDisabled(kind, runId, disabled) {
   if (detailBtn && state.selectedRun === runId) detailBtn.disabled = disabled;
 }
 
+// Capture where focus should land after an action rebuilds its
+// button: the list button for this run, or the detail card button.
+function captureActionFocus(runId) {
+  const active = document.activeElement;
+  if (active?.dataset?.run === runId) state.runFocusIntent = runId;
+  else if (active?.id === 'cancelRunBtn' || active?.id === 'rerunRunBtn') {
+    state.detailFocusIntent = runId;
+  }
+}
+
+// A failed action never renders, so its focus intent must not
+// survive to yank focus on a later tick. Hand focus back to the
+// re-enabled button now if it was lost, then clear the intent.
+function clearActionFocus(runId, listClass, detailId) {
+  const lost = !document.activeElement || document.activeElement === document.body;
+  if (lost && state.runFocusIntent === runId) {
+    document.querySelector(`#runList .${listClass}[data-run="${runId}"]`)
+      ?.focus({ preventScroll: true });
+  }
+  if (lost && state.detailFocusIntent === runId) {
+    $(detailId)?.focus({ preventScroll: true });
+  }
+  if (state.runFocusIntent === runId) state.runFocusIntent = null;
+  if (state.detailFocusIntent === runId) state.detailFocusIntent = null;
+}
+
 async function cancelRun(runId, btn) {
   if (state.cancelling.has(runId)) return;
   if (!confirm('Cancel this run? Steps that already finished stay finished.')) return;
+  captureActionFocus(runId);
   state.cancelling.add(runId);
   setActionDisabled('cancel', runId, true);
   let cancelled = false;
@@ -359,7 +427,10 @@ async function cancelRun(runId, btn) {
     alert(err.message);
   } finally {
     state.cancelling.delete(runId);
-    if (!cancelled) setActionDisabled('cancel', runId, false);
+    if (!cancelled) {
+      setActionDisabled('cancel', runId, false);
+      clearActionFocus(runId, 'cancelBtn', 'cancelRunBtn');
+    }
   }
   // Refresh errors are not cancel errors: the run is cancelled either
   // way, and an alert here would invite a second click for nothing.
@@ -372,6 +443,7 @@ async function cancelRun(runId, btn) {
 async function rerunRun(runId, btn) {
   if (state.rerunning.has(runId)) return;
   if (!confirm('Re-run this run? A fresh run starts with the same input, and every step fires again.')) return;
+  captureActionFocus(runId);
   state.rerunning.add(runId);
   setActionDisabled('rerun', runId, true);
   let created = null;
@@ -381,12 +453,21 @@ async function rerunRun(runId, btn) {
     alert(err.message);
   } finally {
     state.rerunning.delete(runId);
-    if (!created) setActionDisabled('rerun', runId, false);
+    if (!created) {
+      setActionDisabled('rerun', runId, false);
+      clearActionFocus(runId, 'rerunBtn', 'rerunRunBtn');
+    }
   }
   // Refresh errors are not re-run errors: the fresh run exists either
   // way, and an alert here would invite a duplicate re-run.
   if (created) {
+    // Focus intent follows the successor run into its detail, from
+    // either surface: the depth reset in clearRunStatus clears list
+    // intent, and the detail action is where the operator lands.
+    const hadFocus = state.runFocusIntent === runId ||
+      state.detailFocusIntent === runId;
     clearRunStatus();
+    if (hadFocus) state.detailFocusIntent = created.runId;
     await refreshRuns().catch(() => {});
     await selectRun(created.runId).catch(() => {});
   }
@@ -408,37 +489,66 @@ function cappedJson(value) {
 function clearRunStatus() {
   state.runStatus = '';
   $('runStatus').value = '';
+  resetRunDepth();
 }
 
-async function refreshRuns() {
+// A new workflow, a new filter, or a fresh run starts the list at the
+// first page again: depth loaded under the old lens would bury the
+// run the operator just asked for under pages of history.
+function resetRunDepth() {
+  state.runDepth = 20;
+  state.runHasMore = false;
+  state.runLoadingMore = false;
+  state.runMoreError = false;
+  state.runLoadSeq++;
+  state.runHtml = null;
+  state.runFocusIntent = null;
+}
+
+async function refreshRuns(opts = {}) {
   if (!state.selectedWf) return;
+  // A finger or Space key is down on a list button: rebuilding now
+  // would destroy it before release and eat the tap. Defer to the
+  // release handler, like refreshMetrics does for its doors.
+  if (state.runPressed) {
+    state.runPending = true;
+    return;
+  }
   const seq = ++state.runSeq;
   const wfId = state.selectedWf;
   const status = state.runStatus;
+  const depth = state.runDepth;
   let runs;
+  let nextCursor;
   try {
-    runs = await api(
-      `/workflows/${wfId}/runs${status ? `?status=${encodeURIComponent(status)}` : ''}`,
-    );
+    const params = new URLSearchParams({ limit: String(depth) });
+    if (status) params.set('status', status);
+    ({ data: runs, nextCursor } = await apiPage(`/workflows/${wfId}/runs?${params}`));
   } catch (err) {
     // A failed fetch must not leave the previous slice under the new
     // filter or workflow title, reading as if it matched. Say so; the
-    // tick retries every 5s.
-    if (seq === state.runSeq && state.selectedWf === wfId && state.runStatus === status) {
+    // tick retries every 5s. But when the list on screen already
+    // matches this lens, keep it: one failed tick must not wipe up to
+    // 500 loaded runs and the scroll position with them. A failed
+    // Show older keeps the list too, and its button carries the error.
+    if (!opts.preserveOnError &&
+        seq === state.runSeq && state.selectedWf === wfId && state.runStatus === status &&
+        state.runsLens !== `${wfId}|${status}`) {
       $('runList').innerHTML = '<p class="empty">Could not load runs. Retrying.</p>';
+      state.runHtml = null;
     }
     throw err;
   }
   if (seq !== state.runSeq || state.selectedWf !== wfId || state.runStatus !== status) return;
   state.runs = runs;
+  state.runHasMore = nextCursor !== null;
+  state.runsLens = `${wfId}|${status}`;
   const el = $('runList');
-  if (runs.length === 0) {
-    el.innerHTML = status
+  const html = runs.length === 0
+    ? (status
       ? `<p class="empty">No ${esc(status)} runs.</p>`
-      : '<p class="empty">No runs yet. Press Run on the workflow.</p>';
-    return;
-  }
-  el.innerHTML = runs
+      : '<p class="empty">No runs yet. Press Run on the workflow.</p>')
+    : runs
     .map(
       (r) => `<div class="row ${state.selectedRun === r.id ? 'selected' : ''}" data-run="${esc(r.id)}">
         <div class="grow">
@@ -448,11 +558,55 @@ async function refreshRuns() {
         <span class="cancel-slot">${r.status === 'running' ? `<button class="ghost danger cancelBtn" data-run="${esc(r.id)}"${state.cancelling.has(r.id) ? ' disabled' : ''}>Cancel</button>` : `<button class="ghost rerunBtn" data-run="${esc(r.id)}"${state.rerunning.has(r.id) ? ' disabled' : ''}>Re-run</button>`}</span>
       </div>`,
     )
-    .join('');
+    .join('') +
+    (state.runHasMore && depth < 500
+      ? `<button class="ghost moreRunsBtn"${state.runLoadingMore ? ' disabled' : ''}>${state.runLoadingMore ? 'Loading...' : state.runMoreError ? 'Could not load older runs. Try again' : 'Show older runs'}</button>`
+      : state.runHasMore
+        ? '<p class="empty">Showing the newest 500 runs.</p>'
+        : '');
+  // Unchanged tick: leave the DOM alone, so a held press, keyboard
+  // focus, and text selection survive the 5s refresh.
+  if (html === state.runHtml) return;
+  // A press that started while this fetch was in flight: rebuilding
+  // now would destroy the pressed element before release and eat the
+  // tap, so defer the render to the release handler.
+  if (state.runPressed) {
+    state.runPending = true;
+    return;
+  }
+  // When rows do change, hand focus back to the same button instead
+  // of dropping a keyboard operator at the top of the page. Intent
+  // captured before an action disabled its button wins; otherwise
+  // read the focused element. A run button matches by run id across
+  // Cancel and Re-run, so a run finishing under focus keeps it.
+  const active = document.activeElement;
+  const intent = state.runFocusIntent;
+  state.runFocusIntent = null;
+  // A button focused right now beats intent: the operator moved
+  // there deliberately during the load, and its replacement should
+  // take the focus, not the intent target. Intent applies only when
+  // focus was lost (BODY) by disabling the activated button. Focus
+  // deliberately outside the list is left alone entirely.
+  const activeSel = active && el.contains(active)
+    ? active.classList.contains('moreRunsBtn')
+      ? '.moreRunsBtn'
+      : active.dataset?.run
+        ? `.cancelBtn[data-run="${active.dataset.run}"], .rerunBtn[data-run="${active.dataset.run}"]`
+        : null
+    : null;
+  const focusLost = !active || active === document.body;
+  const focusSel = activeSel ??
+    (focusLost && intent === 'more'
+      ? '.moreRunsBtn'
+      : focusLost && intent
+        ? `.cancelBtn[data-run="${intent}"], .rerunBtn[data-run="${intent}"]`
+        : null);
+  el.innerHTML = html;
+  state.runHtml = html;
   el.querySelectorAll('.row').forEach((row) => {
     row.addEventListener('click', (e) => {
       if (e.target.closest('.cancelBtn, .rerunBtn')) return;
-      selectRun(row.dataset.run);
+      selectRun(row.dataset.run).catch(() => {});
     });
   });
   el.querySelectorAll('.cancelBtn').forEach((btn) => {
@@ -467,12 +621,114 @@ async function refreshRuns() {
       rerunRun(btn.dataset.run, btn);
     });
   });
+  el.querySelector('.moreRunsBtn')?.addEventListener('click', () => {
+    showOlderRuns().catch(() => {});
+  });
+  if (focusSel) {
+    const target = el.querySelector(focusSel);
+    // Last page, or the focused row is gone: land focus on the Runs
+    // title instead of the top of the page. A still-disabled target
+    // (action in flight) keeps the intent for the next render.
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+    else if (target) {
+      state.runFocusIntent = focusSel === '.moreRunsBtn'
+        ? 'more'
+        : target.dataset.run;
+    } else $('runsTitle').focus({ preventScroll: true });
+  }
+}
+
+// Grow the depth and refetch the whole window in one request. The
+// cursor API would append just the next page, but then the tick would
+// have to merge pages and older rows would go stale; one window
+// refetch keeps one code path and every row fresh, and 500 rows is
+// small. On failure the depth rolls back so the button retries the
+// same page instead of silently skipping it.
+async function showOlderRuns() {
+  if (state.runLoadingMore || !state.runHasMore || state.runDepth >= 500) return;
+  const wfId = state.selectedWf;
+  const status = state.runStatus;
+  const loadSeq = ++state.runLoadSeq;
+  state.runLoadingMore = true;
+  state.runMoreError = false;
+  state.runDepth = Math.min(500, state.runDepth + 20);
+  const btn = document.querySelector('#runList .moreRunsBtn');
+  if (btn && document.activeElement === btn) state.runFocusIntent = 'more';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Loading...';
+  }
+  let failed = false;
+  try {
+    await refreshRuns({ preserveOnError: true });
+  } catch {
+    failed = true;
+    // Roll back only if this load still owns the depth and the
+    // deeper window never landed: a tick fetch at the new depth may
+    // have succeeded while this one failed, and rolling back then
+    // would shrink a list that already grew. Ownership matters after
+    // an A-B-A workflow hop, where lens checks match again but a
+    // newer load is in flight.
+    if (loadSeq === state.runLoadSeq &&
+        state.selectedWf === wfId && state.runStatus === status &&
+        state.runs.length <= state.runDepth - 20) {
+      state.runDepth = Math.max(20, state.runDepth - 20);
+      state.runMoreError = true;
+    } else {
+      failed = false;
+    }
+  } finally {
+    // Only the load that still owns the flag may clear it: a stale
+    // completion after a workflow switch must not unlock a newer
+    // load still in flight.
+    if (loadSeq === state.runLoadSeq) state.runLoadingMore = false;
+    // A tick that rendered mid-load left a disabled Loading button as
+    // the last render, and this refresh may have been superseded by
+    // that tick, so nothing re-renders until the next tick. Hand the
+    // button back now.
+    if (loadSeq === state.runLoadSeq &&
+        state.selectedWf === wfId && state.runStatus === status) {
+      const done = document.querySelector('#runList .moreRunsBtn');
+      if (done && done.textContent === 'Loading...') {
+        done.disabled = false;
+        done.textContent = failed
+          ? 'Could not load older runs. Try again'
+          : 'Show older runs';
+      }
+      // The render during the load kept the focus intent because the
+      // button was disabled; now that it is back, restore focus
+      // instead of waiting for the next tick. Last page has no
+      // button, so the Runs title takes it.
+      if (state.runFocusIntent === 'more') {
+        const lost = !document.activeElement || document.activeElement === document.body;
+        // Clear either way: an intent that survives the load would
+        // yank focus on a later tick from wherever the operator
+        // deliberately put it.
+        state.runFocusIntent = null;
+        if (lost && done && !done.disabled) done.focus({ preventScroll: true });
+        else if (lost && !done) $('runsTitle').focus({ preventScroll: true });
+      }
+    }
+  }
 }
 
 async function selectRun(runId) {
+  // A detail focus intent belongs to one run: opening another run
+  // must not inherit it and land focus on its action button. List
+  // intent dies here too: opening a run is a deliberate move away
+  // from the list action that captured it.
+  if (state.detailFocusIntent !== runId) state.detailFocusIntent = null;
+  state.runFocusIntent = null;
   state.selectedRun = runId;
   $('detailCard').hidden = false;
-  await refreshRunDetail();
+  try {
+    await refreshRunDetail();
+  } catch (err) {
+    // Failed navigation must not leave an intent that steals focus
+    // when the run is opened later by mouse.
+    if (state.detailFocusIntent === runId) state.detailFocusIntent = null;
+    throw err;
+  }
   refreshRuns().catch(() => {});
 }
 
@@ -488,7 +744,22 @@ async function refreshRunDetail() {
   // and drop any text selection, so a finished run could not be read
   // at leisure.
   const detailKey = JSON.stringify(run);
-  if (state.detailKey === detailKey) return run.status;
+  if (state.detailKey === detailKey) {
+    // A tick may have rebuilt already: settle a pending focus intent
+    // against the button on screen instead of leaving it stale.
+    if (state.detailFocusIntent === run.id) {
+      const lost = !document.activeElement || document.activeElement === document.body;
+      const action = $('cancelRunBtn') ?? $('rerunRunBtn');
+      // Keep the intent while the action is still in flight and
+      // focus is lost: clearing it here would drop the successor
+      // landing when the action completes after a tick.
+      if (!lost || !action || !action.disabled) {
+        state.detailFocusIntent = null;
+        if (lost && action && !action.disabled) action.focus({ preventScroll: true });
+      }
+    }
+    return run.status;
+  }
   state.detailKey = detailKey;
   const openKeys = new Set(
     [...document.querySelectorAll('#runDetail details[open]')].map((d) => d.dataset.dkey),
@@ -537,11 +808,32 @@ async function refreshRunDetail() {
   }
   const rerunOfLink = $('rerunOfLink');
   if (rerunOfLink) {
-    rerunOfLink.addEventListener('click', () => selectRun(run.rerun_of));
+    rerunOfLink.addEventListener('click', () => {
+      // Keyboard activation of the link lands focus on the parent
+      // run action after the rebuild, not BODY. A mouse click keeps
+      // focus wherever the click left it.
+      if (document.activeElement === rerunOfLink) {
+        state.detailFocusIntent = run.rerun_of;
+      }
+      selectRun(run.rerun_of).catch(() => {});
+    });
   }
   document.querySelectorAll('#runDetail details').forEach((d) => {
     if (openKeys.has(d.dataset.dkey)) d.open = true;
   });
+  // Detail action activation: disabling the focused button blurred
+  // to BODY, so land focus on the rebuilt action button. A deliberate
+  // move elsewhere clears the intent instead of stealing focus back.
+  if (state.detailFocusIntent === run.id) {
+    const lost = !document.activeElement || document.activeElement === document.body;
+    const action = $('cancelRunBtn') ?? $('rerunRunBtn');
+    if (lost && action && !action.disabled) {
+      state.detailFocusIntent = null;
+      action.focus({ preventScroll: true });
+    } else if (!lost || !action) {
+      state.detailFocusIntent = null;
+    }
+  }
   return run.status;
 }
 
@@ -639,8 +931,12 @@ async function refreshDead(force = false) {
       clearRunStatus();
       clearWfFilter();
       await selectWorkflow(row.dataset.wf);
-      await selectRun(row.dataset.run);
-      $('detailCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      // A failed detail fetch must not surface as an unhandled
+      // rejection or scroll to a stale detail card.
+      try {
+        await selectRun(row.dataset.run);
+        $('detailCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch { /* tick retries the detail load */ }
     });
   });
   $('replayAllBtn').addEventListener('click', async (event) => {
@@ -861,6 +1157,7 @@ $('wfTrigger').addEventListener('change', (e) => {
 });
 $('runStatus').addEventListener('change', (e) => {
   state.runStatus = e.target.value;
+  resetRunDepth();
   refreshRuns().catch(() => {});
 });
 // Track a press on a metrics door so refreshMetrics can defer a
@@ -881,6 +1178,32 @@ $('runStatus').addEventListener('change', (e) => {
   });
   el.addEventListener('keydown', (e) => {
     if (e.key === ' ' && e.target.closest?.('.metric-link')) state.metricsPressed = true;
+  });
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
+  window.addEventListener('keyup', (e) => { if (e.key === ' ') release(); });
+  window.addEventListener('blur', release);
+}
+// Same press tracking for run list buttons: refreshRuns defers its
+// rebuild while a press is down, and release runs the deferred
+// refresh. The click dispatch lands before the fetch resolves, so
+// the tap is never eaten.
+{
+  const el = $('runList');
+  const isBtn = (t) => t.closest?.('.moreRunsBtn, .cancelBtn, .rerunBtn, .row');
+  const release = () => {
+    if (!state.runPressed) return;
+    state.runPressed = false;
+    if (state.runPending) {
+      state.runPending = false;
+      refreshRuns().catch(() => {});
+    }
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (isBtn(e.target)) state.runPressed = true;
+  });
+  el.addEventListener('keydown', (e) => {
+    if (e.key === ' ' && isBtn(e.target)) state.runPressed = true;
   });
   window.addEventListener('pointerup', release);
   window.addEventListener('pointercancel', release);

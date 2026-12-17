@@ -696,6 +696,24 @@ app.get('/metrics', handle(async (req, res) => {
 // cannot make it negative: finished minus started for a finished run,
 // elapsed so far for a running one, null for a finished run with no
 // finished_at (a legacy row must not grow a fake duration forever).
+//
+// Run list pagination (phase 4, item 15): ?limit= (1 to 500, default
+// 20) and ?cursor= page through the whole history. The cursor is a
+// keyset position, the (started_at, id) of the last row of the page,
+// returned in the X-Next-Cursor header when more rows exist and
+// absent on the last page. Keyset, not offset: a run inserted between
+// pages shifts every offset by one, so offset page two would repeat a
+// row from page one, while a keyset position names a place in the
+// order and the walk continues exactly after it. The body stays the
+// bare array it always was, so existing clients keep working and only
+// pagers read the header. The cursor carries started_at at full
+// microsecond precision, because the JSON timestamps in the body are
+// milliseconds and a cursor built from those would skip runs that
+// started inside the same millisecond as the page boundary. A cursor
+// is only a position: it is not tied to a workflow or a status, and
+// using one with a different filter pages that filter from that
+// position. Malformed cursors are a 400, never a silent restart from
+// the first page, which would hand back rows the caller already saw.
 const RUN_STATUSES = ['running', 'succeeded', 'failed', 'cancelled'];
 // Shared by the run list and the run detail, so the two never disagree
 // about how long a run took.
@@ -705,8 +723,86 @@ const RUN_DURATION_SQL = `CASE
          WHEN finished_at IS NOT NULL
            THEN GREATEST(0, ROUND(EXTRACT(EPOCH FROM (finished_at - started_at)) * 1000))::bigint
        END AS duration_ms`;
+// Cursor times are ISO with a signed extended year when the year
+// leaves 0001 to 9999: -000100 is 100 BC, +010000 is the year 10000.
+// Generation and validation must agree on the whole timestamptz
+// range, or a page boundary on a BC or far-future row would emit a
+// cursor the next page rejects, or worse, one that names a different
+// instant and loops the walk. There is no year zero in this
+// numbering: 1 BC is -000001 and AD 1 is 0001, which is how Postgres
+// extract(year) counts, and leap years follow the astronomical year
+// (extract year plus one for BC), so 5 BC is a leap year and 4 BC is
+// not.
+const RUN_CURSOR_TIME_RE =
+  /^([+-]\d{6}|\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z$/;
+interface RunCursor {
+  i: string;
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  micros: number;
+}
+// A cursor time must be a real instant, not just digit-shaped:
+// Postgres would reject month 13 or Feb 30 with a cast error, and a
+// bad cursor is a 400, not a 500.
+function parseCursorTime(s: string): Omit<RunCursor, 'i'> | null {
+  const m = RUN_CURSOR_TIME_RE.exec(s);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const [month, day, hour, minute, second, micros] = m.slice(2, 8).map(Number);
+  // Canonical sign: a signed year only outside 0001 to 9999, so one
+  // instant has one cursor spelling.
+  if (year === 0 || (m[1].startsWith('+') && year <= 9999) ||
+      (m[1].startsWith('-') && year >= 0) ||
+      (!m[1].startsWith('+') && !m[1].startsWith('-') && year < 1)) {
+    return null;
+  }
+  // The timestamptz range: 4713 BC to the end of AD 294276.
+  if (year < -4713 || year > 294276) return null;
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const astro = year < 0 ? year + 1 : year;
+  const leap = astro % 4 === 0 && (astro % 100 !== 0 || astro % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (day < 1 || day > daysInMonth[month - 1]) return null;
+  return { year, month, day, hour, minute, second, micros };
+}
+
+function parseRunCursor(raw: unknown): RunCursor | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 200) {
+    return null;
+  }
+  // Canonical base64url only: Buffer.from silently ignores characters
+  // outside the alphabet, so check the shape and that re-encoding the
+  // decoded bytes reproduces the input exactly.
+  if (!/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  const bytes = Buffer.from(raw, 'base64url');
+  if (bytes.toString('base64url') !== raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const keys = Object.keys(parsed).sort();
+  if (keys.length !== 2 || keys[0] !== 'i' || keys[1] !== 's') return null;
+  const { s, i } = parsed as { s: unknown; i: unknown };
+  if (typeof s !== 'string') return null;
+  const time = parseCursorTime(s);
+  if (time === null) return null;
+  if (typeof i !== 'string' || !UUID_RE.test(i)) return null;
+  return { ...time, i };
+}
+
 app.get('/workflows/:id/runs', handle(async (req, res) => {
-  const unknown = unknownQueryParam(req, ['status']);
+  const unknown = unknownQueryParam(req, ['status', 'limit', 'cursor']);
   if (unknown !== null) {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
@@ -722,19 +818,70 @@ app.get('/workflows/:id/runs', handle(async (req, res) => {
     return;
   }
   const status = typeof req.query.status === 'string' ? req.query.status : null;
+  let limit = 20;
+  if (req.query.limit !== undefined) {
+    const raw = req.query.limit;
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+      res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
+      return;
+    }
+    limit = parseInt(raw, 10);
+    if (limit < 1 || limit > 500) {
+      res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
+      return;
+    }
+  }
+  let cursor: RunCursor | null = null;
+  if (req.query.cursor !== undefined) {
+    cursor = parseRunCursor(req.query.cursor);
+    if (cursor === null) {
+      res.status(400).json({ error: 'cursor is not a valid page cursor' });
+      return;
+    }
+  }
+  // Fetch one row past the page: its existence is what puts a next
+  // cursor on the response, so an exact-fit last page has none.
+  // The cursor bound is rebuilt with make_timestamptz from validated
+  // components, never cast from the cursor string: a cast would read
+  // a signed year as a timezone displacement. Microseconds ride an
+  // interval so no float ever rounds the boundary.
   const { rows } = await pool.query(
     `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at, rerun_of,
+       (CASE
+          WHEN extract(year from started_at AT TIME ZONE 'UTC') < 0
+            THEN '-' || lpad(abs(extract(year from started_at AT TIME ZONE 'UTC'))::int::text, 6, '0')
+          WHEN extract(year from started_at AT TIME ZONE 'UTC') > 9999
+            THEN '+' || lpad(extract(year from started_at AT TIME ZONE 'UTC')::int::text, 6, '0')
+          ELSE lpad(extract(year from started_at AT TIME ZONE 'UTC')::int::text, 4, '0')
+        END || to_char(started_at AT TIME ZONE 'UTC', '-MM-DD"T"HH24:MI:SS.US"Z"')) AS cursor_ts,
        ${RUN_DURATION_SQL}
      FROM workflow_runs
      WHERE workflow_id = $1 AND ($2::text IS NULL OR status = $2)
-     ORDER BY started_at DESC, id DESC LIMIT 20`,
-    [req.params.id, status],
+       AND ($3::int IS NULL OR (started_at, id) <
+         (make_timestamptz($3, $4, $5, $6, $7, $8, 'UTC') + ($9::int * INTERVAL '1 microsecond'),
+          $10::uuid))
+     ORDER BY started_at DESC, id DESC LIMIT $11`,
+    [
+      req.params.id, status,
+      cursor?.year ?? null, cursor?.month ?? null, cursor?.day ?? null,
+      cursor?.hour ?? null, cursor?.minute ?? null, cursor?.second ?? null,
+      cursor?.micros ?? null, cursor?.i ?? null, limit + 1,
+    ],
   );
+  const page = rows.slice(0, limit);
+  if (rows.length > limit) {
+    const last = page[page.length - 1];
+    const next = Buffer.from(
+      JSON.stringify({ s: last.cursor_ts, i: last.id }),
+    ).toString('base64url');
+    res.set('X-Next-Cursor', next);
+  }
   // duration_ms is a bigint in SQL (a run can wait past the int range
   // of milliseconds), which pg hands back as a string. Numbers are
   // exact here for any plausible duration, so convert at the edge.
+  // cursor_ts is page machinery, not row data, so it stays off the wire.
   res.json(
-    rows.map((r) => ({
+    page.map(({ cursor_ts: _cursorTs, ...r }) => ({
       ...r,
       duration_ms: r.duration_ms === null ? null : Number(r.duration_ms),
     })),
