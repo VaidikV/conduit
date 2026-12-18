@@ -733,9 +733,9 @@ const RUN_DURATION_SQL = `CASE
 // extract(year) counts, and leap years follow the astronomical year
 // (extract year plus one for BC), so 5 BC is a leap year and 4 BC is
 // not.
-const RUN_CURSOR_TIME_RE =
+const CURSOR_TIME_RE =
   /^([+-]\d{6}|\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z$/;
-interface RunCursor {
+interface PageCursor {
   i: string;
   year: number;
   month: number;
@@ -748,8 +748,8 @@ interface RunCursor {
 // A cursor time must be a real instant, not just digit-shaped:
 // Postgres would reject month 13 or Feb 30 with a cast error, and a
 // bad cursor is a 400, not a 500.
-function parseCursorTime(s: string): Omit<RunCursor, 'i'> | null {
-  const m = RUN_CURSOR_TIME_RE.exec(s);
+function parseCursorTime(s: string): Omit<PageCursor, 'i'> | null {
+  const m = CURSOR_TIME_RE.exec(s);
   if (!m) return null;
   const year = Number(m[1]);
   const [month, day, hour, minute, second, micros] = m.slice(2, 8).map(Number);
@@ -772,7 +772,7 @@ function parseCursorTime(s: string): Omit<RunCursor, 'i'> | null {
   return { year, month, day, hour, minute, second, micros };
 }
 
-function parseRunCursor(raw: unknown): RunCursor | null {
+function parsePageCursor(raw: unknown): PageCursor | null {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > 200) {
     return null;
   }
@@ -801,6 +801,72 @@ function parseRunCursor(raw: unknown): RunCursor | null {
   return { ...time, i };
 }
 
+// The limit rule shared by every paged or bounded list (run list, job
+// list, batch replay): an integer 1 to 500, absent means the endpoint
+// default, anything else (repeated, signed, decimal, empty) is a 400
+// rather than a silent clamp that returns a different page size than
+// the caller asked for. Returns null on a bad limit.
+function parseLimitParam(raw: unknown, fallback: number): number | null {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null;
+  const limit = parseInt(raw, 10);
+  return limit < 1 || limit > 500 ? null : limit;
+}
+
+// Cursor timestamp for one timestamptz column, at full microsecond
+// precision with the signed extended year parseCursorTime accepts.
+// Shared by the run list (started_at) and the job list (updated_at)
+// so generation can never drift between the two pagers.
+function cursorTsSql(column: string): string {
+  return `(CASE
+          WHEN extract(year from ${column} AT TIME ZONE 'UTC') < 0
+            THEN '-' || lpad(abs(extract(year from ${column} AT TIME ZONE 'UTC'))::int::text, 6, '0')
+          WHEN extract(year from ${column} AT TIME ZONE 'UTC') > 9999
+            THEN '+' || lpad(extract(year from ${column} AT TIME ZONE 'UTC')::int::text, 6, '0')
+          ELSE lpad(extract(year from ${column} AT TIME ZONE 'UTC')::int::text, 4, '0')
+        END || to_char(${column} AT TIME ZONE 'UTC', '-MM-DD"T"HH24:MI:SS.US"Z"'))`;
+}
+
+// The eight cursor parameters both pagers bind, in order: the bound
+// is rebuilt with make_timestamptz from validated components, never
+// cast from the cursor string, because a cast would read a signed
+// year as a timezone displacement. Microseconds ride an interval so
+// no float ever rounds the boundary. A null year means no cursor.
+function cursorParams(cursor: PageCursor | null): (number | string | null)[] {
+  return [
+    cursor?.year ?? null, cursor?.month ?? null, cursor?.day ?? null,
+    cursor?.hour ?? null, cursor?.minute ?? null, cursor?.second ?? null,
+    cursor?.micros ?? null, cursor?.i ?? null,
+  ];
+}
+
+// Put the next-page cursor on the response when the query found one
+// row past the page, and return the page itself. An exact-fit last
+// page gets no header.
+function sendPageCursor(
+  res: express.Response,
+  rows: Record<string, unknown>[],
+  limit: number,
+): Record<string, unknown>[] {
+  // Pagination state rides the header, not the body, and a 304 can
+  // add a header to a cached response but never remove one: when the
+  // window body is byte-identical and only the next cursor has
+  // disappeared (batch replay drains oldest first, so this is the
+  // common shrink), a cached cursor would survive every tick and
+  // the UI would claim more pages forever. Paged responses are
+  // never stored.
+  res.set('Cache-Control', 'no-store');
+  const page = rows.slice(0, limit);
+  if (rows.length > limit) {
+    const last = page[page.length - 1];
+    res.set(
+      'X-Next-Cursor',
+      Buffer.from(JSON.stringify({ s: last.cursor_ts, i: last.id })).toString('base64url'),
+    );
+  }
+  return page;
+}
+
 app.get('/workflows/:id/runs', handle(async (req, res) => {
   const unknown = unknownQueryParam(req, ['status', 'limit', 'cursor']);
   if (unknown !== null) {
@@ -818,22 +884,14 @@ app.get('/workflows/:id/runs', handle(async (req, res) => {
     return;
   }
   const status = typeof req.query.status === 'string' ? req.query.status : null;
-  let limit = 20;
-  if (req.query.limit !== undefined) {
-    const raw = req.query.limit;
-    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
-      res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
-      return;
-    }
-    limit = parseInt(raw, 10);
-    if (limit < 1 || limit > 500) {
-      res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
-      return;
-    }
+  const limit = parseLimitParam(req.query.limit, 20);
+  if (limit === null) {
+    res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
+    return;
   }
-  let cursor: RunCursor | null = null;
+  let cursor: PageCursor | null = null;
   if (req.query.cursor !== undefined) {
-    cursor = parseRunCursor(req.query.cursor);
+    cursor = parsePageCursor(req.query.cursor);
     if (cursor === null) {
       res.status(400).json({ error: 'cursor is not a valid page cursor' });
       return;
@@ -841,19 +899,9 @@ app.get('/workflows/:id/runs', handle(async (req, res) => {
   }
   // Fetch one row past the page: its existence is what puts a next
   // cursor on the response, so an exact-fit last page has none.
-  // The cursor bound is rebuilt with make_timestamptz from validated
-  // components, never cast from the cursor string: a cast would read
-  // a signed year as a timezone displacement. Microseconds ride an
-  // interval so no float ever rounds the boundary.
   const { rows } = await pool.query(
     `SELECT id, workflow_id, trigger, status, started_at, finished_at, deadline_at, rerun_of,
-       (CASE
-          WHEN extract(year from started_at AT TIME ZONE 'UTC') < 0
-            THEN '-' || lpad(abs(extract(year from started_at AT TIME ZONE 'UTC'))::int::text, 6, '0')
-          WHEN extract(year from started_at AT TIME ZONE 'UTC') > 9999
-            THEN '+' || lpad(extract(year from started_at AT TIME ZONE 'UTC')::int::text, 6, '0')
-          ELSE lpad(extract(year from started_at AT TIME ZONE 'UTC')::int::text, 4, '0')
-        END || to_char(started_at AT TIME ZONE 'UTC', '-MM-DD"T"HH24:MI:SS.US"Z"')) AS cursor_ts,
+       ${cursorTsSql('started_at')} AS cursor_ts,
        ${RUN_DURATION_SQL}
      FROM workflow_runs
      WHERE workflow_id = $1 AND ($2::text IS NULL OR status = $2)
@@ -861,21 +909,9 @@ app.get('/workflows/:id/runs', handle(async (req, res) => {
          (make_timestamptz($3, $4, $5, $6, $7, $8, 'UTC') + ($9::int * INTERVAL '1 microsecond'),
           $10::uuid))
      ORDER BY started_at DESC, id DESC LIMIT $11`,
-    [
-      req.params.id, status,
-      cursor?.year ?? null, cursor?.month ?? null, cursor?.day ?? null,
-      cursor?.hour ?? null, cursor?.minute ?? null, cursor?.second ?? null,
-      cursor?.micros ?? null, cursor?.i ?? null, limit + 1,
-    ],
+    [req.params.id, status, ...cursorParams(cursor), limit + 1],
   );
-  const page = rows.slice(0, limit);
-  if (rows.length > limit) {
-    const last = page[page.length - 1];
-    const next = Buffer.from(
-      JSON.stringify({ s: last.cursor_ts, i: last.id }),
-    ).toString('base64url');
-    res.set('X-Next-Cursor', next);
-  }
+  const page = sendPageCursor(res, rows, limit);
   // duration_ms is a bigint in SQL (a run can wait past the int range
   // of milliseconds), which pg hands back as a string. Numbers are
   // exact here for any plausible duration, so convert at the edge.
@@ -1008,23 +1044,41 @@ app.get('/jobs/:id', handle(async (req, res) => {
 // workflow id and name, so the operator sees why a job died and whose it
 // is before deciding to replay it. A payload whose runId is not a UUID
 // simply has no last_error and no workflow. The inner query picks the
-// 100 rows first, with the workflow filter as a lowercased-text IN over
+// page first, with the workflow filter as a lowercased-text IN over
 // the workflow's run ids (no payload cast can throw, uppercase runIds
 // match, the planner hashes instead of checking every dead job; see
-// queue.ts). Only those 100 rows then join to their run by primary key,
+// queue.ts). Only the page rows then join to their run by primary key,
 // and the last_error lateral keys off the joined run id so it uses the
 // step_executions run index instead of scanning step history per job.
+//
+// Dead-letter list pagination (phase 4, item 16): the list was capped
+// at the newest 100, so in a pile bigger than that, everything older
+// was invisible even though batch replay would happily replay it:
+// the operator could not see what Replay all was about to touch.
+// ?limit= (1 to 500, default 100, the old cap) and ?cursor= now page
+// the whole pile, the same keyset scheme as the run list (ADR-023),
+// on (updated_at, id). For a dead job updated_at is its death time
+// and nothing moves it while it stays dead (the alert claim writes
+// alerted_at only), so the position is stable for the whole walk; a
+// replayed job leaves the pile instead of moving inside it. The
+// cursor is only a position, not tied to a status or workflow, and a
+// malformed one is a 400, never a silent restart. The id tiebreak
+// also makes same-instant deaths list in a stable order, which the
+// old updated_at-only order did not guarantee.
 const JOB_LIST_SELECT = `
   SELECT j.id, j.queue, j.kind, j.status, j.attempts, j.max_attempts,
          j.replay_count, j.payload, j.claimed_by, j.created_at, j.updated_at,
-         le.error AS last_error, r.workflow_id, w.name AS workflow_name
+         j.cursor_ts, le.error AS last_error, r.workflow_id, w.name AS workflow_name
   FROM (
-    SELECT * FROM jobs
+    SELECT *, ${cursorTsSql('updated_at')} AS cursor_ts FROM jobs
     WHERE ($1::text IS NULL OR status = $1)
       AND ($2::uuid IS NULL OR lower(payload->>'runId') IN (
         SELECT id::text FROM workflow_runs WHERE workflow_id = $2::uuid
       ))
-    ORDER BY updated_at DESC LIMIT 100
+      AND ($3::int IS NULL OR (updated_at, id) <
+        (make_timestamptz($3, $4, $5, $6, $7, $8, 'UTC') + ($9::int * INTERVAL '1 microsecond'),
+         $10::uuid))
+    ORDER BY updated_at DESC, id DESC LIMIT $11
   ) j
   LEFT JOIN workflow_runs r ON r.id = CASE
           WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -1038,11 +1092,11 @@ const JOB_LIST_SELECT = `
     ORDER BY se.finished_at DESC NULLS LAST, se.step_index DESC
     LIMIT 1
   ) le ON true
-  ORDER BY j.updated_at DESC`;
+  ORDER BY j.updated_at DESC, j.id DESC`;
 app.get('/jobs', handle(async (req, res) => {
   // Strict like batch replay: a typo'd parameter silently ignored would
   // show the operator a wider pile than the one they asked for.
-  const unknown = unknownQueryParam(req, ['status', 'workflowId']);
+  const unknown = unknownQueryParam(req, ['status', 'workflowId', 'limit', 'cursor']);
   if (unknown !== null) {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
@@ -1065,8 +1119,25 @@ app.get('/jobs', handle(async (req, res) => {
   }
   const workflowId =
     typeof req.query.workflowId === 'string' ? req.query.workflowId : null;
-  const { rows } = await pool.query(JOB_LIST_SELECT, [status ?? null, workflowId]);
-  res.json(rows);
+  const limit = parseLimitParam(req.query.limit, 100);
+  if (limit === null) {
+    res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
+    return;
+  }
+  let cursor: PageCursor | null = null;
+  if (req.query.cursor !== undefined) {
+    cursor = parsePageCursor(req.query.cursor);
+    if (cursor === null) {
+      res.status(400).json({ error: 'cursor is not a valid page cursor' });
+      return;
+    }
+  }
+  const { rows } = await pool.query(JOB_LIST_SELECT, [
+    status ?? null, workflowId, ...cursorParams(cursor), limit + 1,
+  ]);
+  const page = sendPageCursor(res, rows, limit);
+  // cursor_ts is page machinery, not row data, so it stays off the wire.
+  res.json(page.map(({ cursor_ts: _cursorTs, ...r }) => r));
 }));
 
 // Batch dead-letter replay (phase 4, item 4): after an outage, replay a
@@ -1107,18 +1178,10 @@ app.post('/jobs/replay', handle(async (req, res) => {
     res.status(400).json({ error: 'status query parameter must be dead' });
     return;
   }
-  let limit = 100;
-  if (req.query.limit !== undefined) {
-    const raw = req.query.limit;
-    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
-      res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
-      return;
-    }
-    limit = parseInt(raw, 10);
-    if (limit < 1 || limit > 500) {
-      res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
-      return;
-    }
+  const limit = parseLimitParam(req.query.limit, 100);
+  if (limit === null) {
+    res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
+    return;
   }
   const result = await replayDeadJobs(limit, workflowId);
   res.json({

@@ -39,6 +39,16 @@ const state = {
   // follows would see no focus to hand back): 'more' for Show older,
   // a run id for Cancel and Re-run.
   runFocusIntent: null, detailFocusIntent: null,
+  // Dead-letter pagination, same window scheme as runs: 100 at first
+  // (the old hard cap), 100 more per Show older tap, up to 500. The
+  // tick refetches the whole depth so loaded older jobs survive the
+  // 5s refresh. deadSeq drops a slower earlier fetch, deadHtml skips
+  // an unchanged rebuild, and a press defers the rebuild so a tap on
+  // Replay is never eaten, the ADR-022 treatment the run list got.
+  deadDepth: 100, deadHasMore: false, deadLoadingMore: false,
+  deadMoreError: false, deadSeq: 0, deadLoadSeq: 0, deadCount: 0,
+  deadLens: null, deadHtml: null, deadPressed: false, deadPending: false,
+  deadFocusIntent: null,
   // Last rendered metrics rows and selection, so an unchanged tick
   // skips the rebuild: rebuilding under a finger or a held Space key
   // destroys the pressed button before release and eats the tap.
@@ -82,8 +92,8 @@ async function api(path, opts) {
   return data;
 }
 
-// Like api(), but also returns the X-Next-Cursor header: the run list
-// body is a bare array, and whether older runs exist rides the header.
+// Like api(), but also returns the X-Next-Cursor header: paged list
+// bodies are bare arrays, and whether older rows exist rides the header.
 async function apiPage(path) {
   const res = await fetch(path, { headers: { 'content-type': 'application/json' } });
   const data = await res.json().catch(() => ({}));
@@ -854,35 +864,20 @@ function wireDeadFilter(el) {
       return;
     }
     state.deadWf = sel.value;
+    // A new scope starts at the first page again: depth loaded under
+    // the old filter would bury this workflow's newest deaths under
+    // pages of its history, the run list lens rule.
+    resetDeadDepth();
     // Force: the select keeps focus after a change, and the focus guard
     // exists for the tick, not for the operator's own change.
     refreshDead(true).catch(() => {});
   });
 }
 
-async function refreshDead(force = false) {
-  // While a Replay all drain runs, the 5s tick must not rebuild the list
-  // with a fresh enabled button and let a second drain start.
-  if (state.replayingAll) return;
-  // The tick rebuild would destroy the filter select mid-use: skip while
-  // it has focus, the next tick after blur refreshes the list.
-  if (!force && document.activeElement?.id === 'deadWfFilter') return;
-  const deadWf = state.deadWf;
-  const jobs = await api(
-    deadWf ? `/jobs?status=dead&workflowId=${encodeURIComponent(deadWf)}` : '/jobs?status=dead',
-  );
-  // A tick fetch already in flight when the drain started, or when the
-  // filter changed, resolves here: do not rebuild with stale scope.
-  if (state.replayingAll || state.deadWf !== deadWf) return;
-  if (!force && document.activeElement?.id === 'deadWfFilter') return;
-  const el = $('deadList');
+function deadFilterHtml(deadWf, show) {
+  if (!show) return '';
   const selectedWf = state.workflows.find((w) => w.id === deadWf);
-  const wfName = selectedWf?.name;
-  // The filter select shows whenever there is a pile to scope, and stays
-  // while a filter is active so an empty filtered pile can be unscoped.
-  const filterHtml =
-    jobs.length > 0 || deadWf
-      ? `<select id="deadWfFilter" class="dead-filter" aria-label="Filter dead jobs by workflow">
+  return `<select id="deadWfFilter" class="dead-filter" aria-label="Filter dead jobs by workflow">
            <option value="">All workflows</option>
            ${state.workflows
              .map(
@@ -890,23 +885,92 @@ async function refreshDead(force = false) {
                  `<option value="${esc(w.id)}"${w.id === deadWf ? ' selected' : ''}>${esc(wfLabel(w))}</option>`,
              )
              .join('')}
-           ${deadWf && !wfName ? `<option value="${esc(deadWf)}" selected>${esc(deadWf.slice(0, 8))}</option>` : ''}
-         </select>`
-      : '';
-  if (jobs.length === 0) {
-    el.innerHTML =
-      (filterHtml ? `<div class="row" style="padding:0 8px 10px 0">${filterHtml}</div>` : '') +
-      `<p class="empty">${deadWf ? 'No dead jobs for this workflow.' : 'No dead jobs.'}</p>`;
-    wireDeadFilter(el);
+           ${deadWf && !selectedWf ? `<option value="${esc(deadWf)}" selected>${esc(deadWf.slice(0, 8))}</option>` : ''}
+         </select>`;
+}
+
+function resetDeadDepth() {
+  state.deadDepth = 100;
+  state.deadHasMore = false;
+  state.deadLoadingMore = false;
+  state.deadMoreError = false;
+  state.deadLoadSeq++;
+  state.deadHtml = null;
+  state.deadFocusIntent = null;
+}
+
+async function refreshDead(force = false, opts = {}) {
+  // While a Replay all drain runs, the 5s tick must not rebuild the list
+  // with a fresh enabled button and let a second drain start.
+  if (state.replayingAll) return;
+  // The tick rebuild would destroy the filter select mid-use: skip while
+  // it has focus, the next tick after blur refreshes the list.
+  if (!force && document.activeElement?.id === 'deadWfFilter') return;
+  // A finger or Space key is down on a list button: rebuilding now
+  // would destroy it before release and eat the tap. Defer to the
+  // release handler, like refreshRuns does.
+  if (state.deadPressed && !force) {
+    state.deadPending = true;
     return;
   }
-  const countLabel =
-    jobs.length >= 100 ? '100+ dead jobs' : `${jobs.length} dead ${jobs.length === 1 ? 'job' : 'jobs'}`;
-  el.innerHTML =
-    `<div class="row" style="padding:0 8px 10px 0">
+  const seq = ++state.deadSeq;
+  const deadWf = state.deadWf;
+  const depth = state.deadDepth;
+  let jobs;
+  let nextCursor;
+  try {
+    const params = new URLSearchParams({ status: 'dead', limit: String(depth) });
+    if (deadWf) params.set('workflowId', deadWf);
+    ({ data: jobs, nextCursor } = await apiPage(`/jobs?${params}`));
+  } catch (err) {
+    // A failed fetch must not leave the previous scope's rows under
+    // the new filter, reading as if they matched. When the list on
+    // screen already matches this scope, keep it: one failed tick
+    // must not wipe up to 500 loaded jobs. A failed Show older keeps
+    // the list too, and its button carries the error.
+    if (!opts.preserveOnError &&
+        seq === state.deadSeq && state.deadWf === deadWf &&
+        state.deadLens !== deadWf) {
+      // The filter select stays: an operator who just changed scope
+      // into a failing fetch must still be able to change it back
+      // without waiting for a tick to succeed.
+      const el = $('deadList');
+      const filterFocused = document.activeElement?.id === 'deadWfFilter';
+      const filterHtml = deadFilterHtml(deadWf, state.deadCount > 0 || !!deadWf);
+      el.innerHTML =
+        (filterHtml ? `<div class="row dead-head" style="padding:0 8px 10px 0">${filterHtml}</div>` : '') +
+        '<p class="empty">Could not load dead jobs. Retrying.</p>';
+      state.deadHtml = null;
+      wireDeadFilter(el);
+      if (filterFocused) el.querySelector('#deadWfFilter')?.focus({ preventScroll: true });
+    }
+    throw err;
+  }
+  // A tick fetch already in flight when the drain started, or when the
+  // filter changed, resolves here: do not rebuild with stale scope.
+  if (seq !== state.deadSeq || state.replayingAll || state.deadWf !== deadWf) return;
+  if (!force && document.activeElement?.id === 'deadWfFilter') return;
+  state.deadHasMore = nextCursor !== null;
+  state.deadCount = jobs.length;
+  state.deadLens = deadWf;
+  const el = $('deadList');
+  const selectedWf = state.workflows.find((w) => w.id === deadWf);
+  // The filter select shows whenever there is a pile to scope, and stays
+  // while a filter is active so an empty filtered pile can be unscoped.
+  const filterHtml = deadFilterHtml(deadWf, jobs.length > 0 || !!deadWf);
+  // The count is exact only on the last page: with a next cursor the
+  // pile is bigger than the window, and the label says so instead of
+  // claiming the window is the pile, which the old 100 cap did.
+  const countLabel = state.deadHasMore
+    ? `${jobs.length}+ dead jobs`
+    : `${jobs.length} dead ${jobs.length === 1 ? 'job' : 'jobs'}`;
+  const html = jobs.length === 0
+    ? (filterHtml ? `<div class="row" style="padding:0 8px 10px 0">${filterHtml}</div>` : '') +
+      `<p class="empty">${deadWf ? 'No dead jobs for this workflow.' : 'No dead jobs.'}</p>`
+    : `<div class="row dead-head" style="padding:0 8px 10px 0">
        <div class="sub keep">${countLabel}</div>
        ${filterHtml}
-       <button class="ghost" id="replayAllBtn">Replay all (${jobs.length >= 100 ? '100+' : jobs.length})</button>
+       <button class="ghost" id="replayAllBtn">Replay all (${state.deadHasMore ? `${jobs.length}+` : jobs.length})</button>
      </div>` +
     jobs
       .map((j) => {
@@ -921,7 +985,53 @@ async function refreshDead(force = false) {
         <button class="ghost replayBtn" data-job="${esc(j.id)}">Replay</button>
       </div>`;
       })
-      .join('');
+      .join('') +
+    (state.deadHasMore && depth < 500
+      ? `<button class="ghost moreDeadBtn"${state.deadLoadingMore ? ' disabled' : ''}>${state.deadLoadingMore ? 'Loading...' : state.deadMoreError ? 'Could not load older dead jobs. Try again' : 'Show older dead jobs'}</button>`
+      : state.deadHasMore
+        ? '<p class="empty">Showing the newest 500 dead jobs.</p>'
+        : '');
+  // Unchanged tick: leave the DOM alone, so a held press, keyboard
+  // focus, and text selection survive the 5s refresh.
+  if (html === state.deadHtml) return;
+  // A press that started while this fetch was in flight: rebuilding
+  // now would destroy the pressed element before release and eat the
+  // tap, so defer the render to the release handler. This holds for
+  // forced refreshes too: a Show older load landing while a finger
+  // is down on Replay must not rebuild under it. The activating
+  // press itself is never down here, because release clears it
+  // before the click that starts a load.
+  if (state.deadPressed) {
+    state.deadPending = true;
+    return;
+  }
+  // When rows do change, hand focus back to the same button instead
+  // of dropping a keyboard operator at the top of the page. Intent
+  // captured before an action disabled its button wins; otherwise
+  // read the focused element.
+  const active = document.activeElement;
+  const intent = state.deadFocusIntent;
+  state.deadFocusIntent = null;
+  const activeSel = active && el.contains(active)
+    ? active.classList.contains('moreDeadBtn')
+      ? '.moreDeadBtn'
+      : active.id === 'replayAllBtn'
+        ? '#replayAllBtn'
+        : active.dataset?.job
+          ? `.replayBtn[data-job="${active.dataset.job}"]`
+          : null
+    : null;
+  const focusLost = !active || active === document.body;
+  const focusSel = activeSel ??
+    (focusLost && intent === 'more'
+      ? '.moreDeadBtn'
+      : focusLost && intent === 'all'
+        ? '#replayAllBtn'
+        : focusLost && intent
+          ? `.replayBtn[data-job="${intent}"]`
+          : null);
+  el.innerHTML = html;
+  state.deadHtml = html;
   wireDeadFilter(el);
   // A dead row opens its run, so why it died is one tap away. Rows with
   // no workflow (poison payload) have no run to open.
@@ -939,17 +1049,21 @@ async function refreshDead(force = false) {
       } catch { /* tick retries the detail load */ }
     });
   });
-  $('replayAllBtn').addEventListener('click', async (event) => {
+  el.querySelector('.moreDeadBtn')?.addEventListener('click', () => {
+    showOlderDead().catch(() => {});
+  });
+  $('replayAllBtn')?.addEventListener('click', async (event) => {
     const btn = event.currentTarget;
     const scope = deadWf ? ` for ${selectedWf ? wfLabel(selectedWf) : 'this workflow'}` : '';
     if (!confirm(`Replay ${countLabel}${scope}?`)) return;
+    if (document.activeElement === btn) state.deadFocusIntent = 'all';
     btn.disabled = true;
     state.replayingAll = true;
     // Scope is fixed for the drain: lock the filter and row buttons so
     // the card cannot claim a different scope than the one replaying.
     const sel = el.querySelector('#deadWfFilter');
     if (sel) sel.disabled = true;
-    el.querySelectorAll('.replayBtn').forEach((b) => { b.disabled = true; });
+    el.querySelectorAll('.replayBtn, .moreDeadBtn').forEach((b) => { b.disabled = true; });
     try {
       // Drain in bounded batches of 100 until the pile is empty. Stop if
       // a batch replays nothing (the rest are locked by another replay),
@@ -967,22 +1081,123 @@ async function refreshDead(force = false) {
     } finally {
       state.replayingAll = false;
       btn.disabled = false;
-      await refreshDead(true).catch(() => {});
+      // The pile shrank under the window: refetch the same depth so
+      // older jobs slide up into view, and force past the unchanged
+      // check because the rows on screen are the pre-drain ones.
+      state.deadHtml = null;
+      await refreshDead(true).catch(() => {
+        // No render consumed the focus intent: clear it, or a later
+        // tick would yank focus back to this button unasked.
+        state.deadFocusIntent = null;
+      });
     }
   });
   el.querySelectorAll('.replayBtn').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (document.activeElement === btn) state.deadFocusIntent = btn.dataset.job;
       btn.disabled = true;
       try {
         await api(`/jobs/${btn.dataset.job}/replay`, { method: 'POST', body: '{}' });
-        await refreshDead();
+        state.deadHtml = null;
+        await refreshDead(true);
       } catch (err) {
+        // No render consumed the focus intent: clear it, or a later
+        // tick would yank focus back to this button unasked.
+        state.deadFocusIntent = null;
         alert(err.message);
       } finally {
-        btn.disabled = false;
+        // A drain that started while this replay was in flight owns
+        // the card's disabled state; do not unlock a row button
+        // under it.
+        if (!state.replayingAll) btn.disabled = false;
       }
     });
   });
+  if (focusSel) {
+    const target = el.querySelector(focusSel);
+    // Last page, or the focused row was replayed away: land focus on
+    // the Dead letters title instead of the top of the page. A
+    // still-disabled target (action in flight) keeps the intent for
+    // the next render.
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+    else if (target) {
+      state.deadFocusIntent = focusSel === '.moreDeadBtn'
+        ? 'more'
+        : focusSel === '#replayAllBtn'
+          ? 'all'
+          : target.dataset.job;
+    } else $('deadTitle').focus({ preventScroll: true });
+  }
+}
+
+// Grow the depth and refetch the whole window in one request, the
+// run list scheme: the cursor API would append just the next page,
+// but then the tick would have to merge pages and older rows would
+// go stale. On failure the depth rolls back so the button retries
+// the same page instead of silently skipping it.
+async function showOlderDead() {
+  if (state.replayingAll || state.deadLoadingMore || !state.deadHasMore || state.deadDepth >= 500) return;
+  const deadWf = state.deadWf;
+  const loadSeq = ++state.deadLoadSeq;
+  state.deadLoadingMore = true;
+  state.deadMoreError = false;
+  state.deadDepth = Math.min(500, state.deadDepth + 100);
+  const btn = document.querySelector('#deadList .moreDeadBtn');
+  if (btn && document.activeElement === btn) state.deadFocusIntent = 'more';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Loading...';
+  }
+  let failed = false;
+  try {
+    await refreshDead(true, { preserveOnError: true });
+  } catch {
+    failed = true;
+    // Roll back only if this load still owns the depth and the
+    // deeper window never landed: a tick fetch at the new depth may
+    // have succeeded while this one failed, and rolling back then
+    // would shrink a list that already grew.
+    if (loadSeq === state.deadLoadSeq &&
+        state.deadWf === deadWf &&
+        state.deadCount <= state.deadDepth - 100) {
+      state.deadDepth = Math.max(100, state.deadDepth - 100);
+      state.deadMoreError = true;
+    } else {
+      failed = false;
+    }
+  } finally {
+    // Only the load that still owns the flag may clear it: a stale
+    // completion after a filter switch must not unlock a newer load
+    // still in flight.
+    if (loadSeq === state.deadLoadSeq) state.deadLoadingMore = false;
+    // A drain that started while this load was in flight owns the
+    // card's disabled state: handing the button back here would
+    // unlock it mid-drain, and a click then would grow the depth
+    // silently under the drain. The post-drain refresh renders the
+    // button state fresh.
+    if (loadSeq === state.deadLoadSeq && state.deadWf === deadWf && !state.replayingAll) {
+      // A tick that rendered mid-load left a disabled Loading button
+      // as the last render, and this refresh may have been superseded
+      // by that tick, so nothing re-renders until the next tick.
+      // Hand the button back now.
+      const done = document.querySelector('#deadList .moreDeadBtn');
+      if (done && done.textContent === 'Loading...') {
+        done.disabled = false;
+        done.textContent = failed
+          ? 'Could not load older dead jobs. Try again'
+          : 'Show older dead jobs';
+      }
+      if (state.deadFocusIntent === 'more') {
+        const lost = !document.activeElement || document.activeElement === document.body;
+        // Clear either way: an intent that survives the load would
+        // yank focus on a later tick from wherever the operator
+        // deliberately put it.
+        state.deadFocusIntent = null;
+        if (lost && done && !done.disabled) done.focus({ preventScroll: true });
+        else if (lost && !done) $('deadTitle').focus({ preventScroll: true });
+      }
+    }
+  }
 }
 
 // Metrics is where a bad night is spotted, so every number there is a
@@ -1204,6 +1419,31 @@ $('runStatus').addEventListener('change', (e) => {
   });
   el.addEventListener('keydown', (e) => {
     if (e.key === ' ' && isBtn(e.target)) state.runPressed = true;
+  });
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
+  window.addEventListener('keyup', (e) => { if (e.key === ' ') release(); });
+  window.addEventListener('blur', release);
+}
+// Same press tracking for dead-letter buttons: refreshDead defers
+// its rebuild while a press is down, and release runs the deferred
+// refresh.
+{
+  const el = $('deadList');
+  const isBtn = (t) => t.closest?.('.moreDeadBtn, .replayBtn, #replayAllBtn, .row[data-run]');
+  const release = () => {
+    if (!state.deadPressed) return;
+    state.deadPressed = false;
+    if (state.deadPending) {
+      state.deadPending = false;
+      refreshDead().catch(() => {});
+    }
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (isBtn(e.target)) state.deadPressed = true;
+  });
+  el.addEventListener('keydown', (e) => {
+    if (e.key === ' ' && isBtn(e.target)) state.deadPressed = true;
   });
   window.addEventListener('pointerup', release);
   window.addEventListener('pointercancel', release);

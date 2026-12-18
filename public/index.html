@@ -138,7 +138,7 @@
   .wf-count { color: var(--muted); font-size: 13px; margin: 0; padding: 2px 8px 6px; }
   .runs-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
   /* Full-width door to older runs, under the list it extends. */
-  button.moreRunsBtn { width: 100%; margin-top: 12px; }
+  button.moreRunsBtn, button.moreDeadBtn { width: 100%; margin-top: 12px; }
   .runs-head h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   select.wf-trigger, select.run-status {
     font: inherit;
@@ -150,6 +150,15 @@
     padding: 8px 10px;
     background: #fff;
     color: var(--text);
+  }
+  /* Phone: count, filter, and Replay all cannot share one line
+     without truncating the filter label, so the header wraps and
+     the filter takes its own full-width line. */
+  .row.dead-head { flex-wrap: wrap; }
+  .row.dead-head .dead-filter { flex: 1 1 160px; }
+  @media (max-width: 560px) {
+    .row.dead-head .dead-filter { order: 3; flex-basis: 100%; }
+    .row.dead-head #replayAllBtn { order: 2; margin-left: auto; }
   }
   select.dead-filter {
     font: inherit;
@@ -341,7 +350,7 @@
       </div>
     </section>
     <section class="card">
-      <h2>Dead letters</h2>
+      <h2 id="deadTitle" tabindex="-1">Dead letters</h2>
       <div id="deadList"><p class="empty">Loading</p></div>
     </section>
     <section class="card">
