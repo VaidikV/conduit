@@ -54,6 +54,12 @@ const state = {
   // destroys the pressed button before release and eats the tap.
   metricsRowsKey: null, metricsSelected: undefined,
   metricsPressed: false, metricsPending: false,
+  // Metrics order. Failures first is the default: Metrics is where a
+  // bad night is spotted, so the workflows that are failing sit on
+  // top instead of wherever their name falls. Name is one tap away
+  // for finding a known workflow. The sort lives in the API query,
+  // so the order on screen is the order the server computed.
+  metricsSort: 'failures',
   // Run ids with a cancel or re-run request in flight. The 5s tick
   // rebuilds the list and detail, so disabling only the clicked button
   // would hand back a fresh enabled one mid-request, and the list and
@@ -1231,7 +1237,7 @@ async function openMetricsRuns(wfId, status) {
 
 async function refreshMetrics() {
   const seq = ++state.metricsSeq;
-  const metrics = await api('/metrics');
+  const metrics = await api(`/metrics?sort=${state.metricsSort}`);
   if (seq !== state.metricsSeq) return;
   const el = $('metricsList');
   const fmtMs = (ms) => fmtDuration(ms) || '-';
@@ -1374,6 +1380,10 @@ $('runStatus').addEventListener('change', (e) => {
   state.runStatus = e.target.value;
   resetRunDepth();
   refreshRuns().catch(() => {});
+});
+$('metricsSort').addEventListener('change', (e) => {
+  state.metricsSort = e.target.value;
+  refreshMetrics().catch(() => {});
 });
 // Track a press on a metrics door so refreshMetrics can defer a
 // rebuild until release. Release re-runs the refresh; the fetch

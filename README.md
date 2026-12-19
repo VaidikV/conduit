@@ -107,7 +107,7 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `GET /jobs?status=dead` | Dead-letter queue (`&workflowId=` narrows to one workflow; rows carry the workflow name and last error; `?limit=` 1 to 500, default 100, and `?cursor=` from the `X-Next-Cursor` response header page through the whole pile) |
 | `POST /jobs/:id/replay` | Replay a dead job with fresh budgets |
 | `POST /jobs/replay?status=dead` | Replay dead jobs in one bounded batch, oldest first (`limit` 1 to 500, default 100; `&workflowId=` narrows to one workflow; response reports how many remain in scope) |
-| `GET /metrics` | Per-workflow runs, failure rate, average and p95 duration (`?workflowId=` narrows to one) |
+| `GET /metrics` | Per-workflow runs, failure rate, average and p95 duration (`?workflowId=` narrows to one, `?sort=failures` puts failing workflows first) |
 | `POST /workflows/:id/secrets` | Create or replace a named secret (the value is never returned) |
 | `GET /workflows/:id/secrets` | List a workflow's secret names |
 | `DELETE /workflows/:id/secrets/:name` | Delete a secret |

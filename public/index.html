@@ -140,7 +140,7 @@
   /* Full-width door to older runs, under the list it extends. */
   button.moreRunsBtn, button.moreDeadBtn { width: 100%; margin-top: 12px; }
   .runs-head h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-  select.wf-trigger, select.run-status {
+  select.wf-trigger, select.run-status, select.metrics-sort {
     font: inherit;
     font-size: 13px;
     flex: none;
@@ -354,7 +354,13 @@
       <div id="deadList"><p class="empty">Loading</p></div>
     </section>
     <section class="card">
-      <h2>Metrics</h2>
+      <div class="runs-head">
+        <h2>Metrics</h2>
+        <select id="metricsSort" class="metrics-sort" aria-label="Sort metrics">
+          <option value="failures" selected>Failures first</option>
+          <option value="name">Name</option>
+        </select>
+      </div>
       <div id="metricsList"><p class="empty">Loading</p></div>
     </section>
   </div>

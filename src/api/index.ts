@@ -590,10 +590,12 @@ app.delete('/workflows/:id/secrets/:name', handle(async (req, res) => {
 // Observability (phase 3, decision 9): per-workflow counts, durations, and
 // failure rates, aggregated from the run_events table. A workflow with no
 // runs appears with zeros. Optional ?workflowId= narrows to one workflow.
+// ?sort=name (the default) orders by name then id; ?sort=failures puts the
+// workflows that are failing first (phase 4, item 17).
 app.get('/metrics', handle(async (req, res) => {
   // Strict like GET /jobs: a typo'd workflowId silently ignored would
   // report every workflow when the operator asked for one.
-  const unknown = unknownQueryParam(req, ['workflowId']);
+  const unknown = unknownQueryParam(req, ['workflowId', 'sort']);
   if (unknown !== null) {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
@@ -606,10 +608,32 @@ app.get('/metrics', handle(async (req, res) => {
     res.status(400).json({ error: 'workflowId must be a UUID' });
     return;
   }
+  if (
+    req.query.sort !== undefined &&
+    req.query.sort !== 'name' &&
+    req.query.sort !== 'failures'
+  ) {
+    res.status(400).json({ error: 'sort must be name or failures' });
+    return;
+  }
   const workflowId =
     typeof req.query.workflowId === 'string' ? req.query.workflowId : null;
   const where = workflowId ? 'WHERE w.id = $1' : '';
   const params = workflowId ? [workflowId] : [];
+  // Failures first: most failed runs on top, then the higher failure
+  // rate, so a workflow failing every run outranks one failing the
+  // same count out of hundreds. The rate is an exact numeric fraction,
+  // not a float, so near-equal rates never swap on rounding. Name then
+  // id breaks every remaining tie, the ADR-022 stability rule, so rows
+  // only move when the numbers behind them move.
+  const orderBy =
+    req.query.sort === 'failures'
+      ? `COUNT(*) FILTER (WHERE e.event_type = 'run_failed') DESC,
+         (COUNT(*) FILTER (WHERE e.event_type = 'run_failed'))::numeric
+           / NULLIF(COUNT(*) FILTER (WHERE e.event_type IN ('run_succeeded', 'run_failed')), 0)
+           DESC NULLS LAST,
+         w.name, w.id`
+      : 'w.name, w.id';
   const { rows } = await pool.query(
     `SELECT w.id AS workflow_id, w.name AS workflow_name,
        COUNT(*) FILTER (WHERE e.event_type = 'run_succeeded') AS runs_succeeded,
@@ -625,7 +649,7 @@ app.get('/metrics', handle(async (req, res) => {
      LEFT JOIN run_events e ON e.workflow_id = w.id
      ${where}
      GROUP BY w.id, w.name
-     ORDER BY w.name, w.id`,
+     ORDER BY ${orderBy}`,
     params,
   );
   const dwhere = workflowId
