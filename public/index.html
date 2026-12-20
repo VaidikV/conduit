@@ -156,11 +156,14 @@
      the filter takes its own full-width line. */
   .row.dead-head { flex-wrap: wrap; }
   .row.dead-head .dead-filter { flex: 1 1 160px; }
-  @media (max-width: 560px) {
-    .row.dead-head .dead-filter { order: 3; flex-basis: 100%; }
-    .row.dead-head #replayAllBtn { order: 2; margin-left: auto; }
-  }
-  select.dead-filter {
+  /* Two header lines by design: count and Replay all, then the view
+     and workflow selects. One line cannot hold all four in the narrow
+     column without truncating a select or stranding the button. */
+  .row.dead-head .dead-count { order: 1; }
+  .row.dead-head #replayAllBtn { order: 2; margin-left: auto; }
+  .row.dead-head .dead-view { order: 3; }
+  .row.dead-head .dead-filter { order: 4; }
+  select.dead-filter, select.dead-view {
     font: inherit;
     font-size: 13px;
     flex: 1;
@@ -172,6 +175,18 @@
     background: #fff;
     color: var(--text);
   }
+  select.dead-view { flex: none; }
+  /* Expanded group jobs sit indented under their group row, so the
+     eye reads them as belonging to that workflow plus error. */
+  .dead-group-jobs { margin-left: 16px; border-left: 2px solid var(--border); padding-left: 8px; }
+  /* Plain rows inside the group: one divider each, no stacked card
+     borders or rounded corners touching. */
+  .dead-group-jobs .row { margin: 0; border-radius: 0; padding-left: 8px; padding-right: 0; }
+  .dead-group-jobs .row:first-child { border-top: none; }
+  button.moreGroupJobsBtn { width: 100%; margin: 8px 0; }
+  .dead-group { cursor: default; display: block; margin: 0; border-radius: 0; padding-left: 0; padding-right: 0; }
+  .dead-group-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .dead-group-head .name { min-width: 0; }
   input, textarea {
     font: inherit;
     font-size: 14px;

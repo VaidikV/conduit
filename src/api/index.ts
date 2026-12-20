@@ -1035,6 +1035,109 @@ app.post('/runs/:id/rerun', handle(async (req, res) => {
   });
 }));
 
+// Dead-letter grouping (phase 4, item 18): after an outage the pile is
+// mostly one workflow failing the same way hundreds of times, and the
+// flat list makes the operator read that one fact hundreds of times.
+// A group is one workflow plus one last error, with a count, so the
+// pile reads as the handful of distinct failures it actually is.
+// The group key is a SHA-256 of the workflow id and the exact error
+// text, length-prefixed so null, empty, and separator-carrying errors
+// can never collide in the encoding. The key is what the expand
+// filter on GET /jobs takes, because the error itself can be long,
+// null, or full of characters a query string would mangle, and the
+// workflow can be absent (a poison payload belongs to no workflow).
+// Hashing in SQL keeps one definition of group identity for both the
+// grouping query and the expand filter, so they cannot drift.
+function deadGroupKeySql(workflowId: string, lastError: string): string {
+  return `encode(sha256(convert_to(
+    'W' || coalesce(${workflowId}::text, '-') ||
+    '|E' || CASE WHEN ${lastError} IS NULL THEN 'N'
+                 ELSE 'S' || octet_length(${lastError}) || ':' || ${lastError} END,
+    'UTF8')), 'hex')`;
+}
+
+// The last error of a job's run, the same lateral the flat list uses:
+// newest step error, finished_at descending with nulls last, then
+// step_index descending. Migration 019 indexes exactly this order.
+const LAST_ERROR_LATERAL = `
+  LEFT JOIN LATERAL (
+    SELECT se.error FROM step_executions se
+    WHERE se.run_id = r.id
+      AND se.error IS NOT NULL
+    ORDER BY se.finished_at DESC NULLS LAST, se.step_index DESC
+    LIMIT 1
+  ) le ON true`;
+const JOB_RUN_JOIN = `
+  LEFT JOIN workflow_runs r ON r.id = CASE
+          WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          THEN (j.payload->>'runId')::uuid
+        END
+  LEFT JOIN workflows w ON w.id = r.workflow_id`;
+
+// Groups of the dead pile, biggest first: the outage that killed the
+// most jobs is the first row, and newest death breaks count ties so a
+// fresh failure outranks an old pile of the same size. Name, error,
+// and workflow id break the rest, so rows only move when the numbers
+// behind them move. The workflowId filter scopes the grouping to one
+// workflow, the same scope the flat list and batch replay take, and a
+// workflow that does not exist is an empty pile, not an error. The
+// limit bounds groups, not jobs: one row past the limit sets
+// X-Truncated, so a caller summing counts knows the total is a floor,
+// never a silent exact number. There is no cursor: group order rides
+// on counts that change as jobs die and replay, so a keyset position
+// would name a place that stops existing between pages. Raising the
+// limit is the way to see smaller groups, and the flat list pages
+// every job regardless. Registered before /jobs/:id so the literal
+// segment wins over the id parameter.
+app.get('/jobs/groups', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, ['workflowId', 'limit']);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
+  if (
+    req.query.workflowId !== undefined &&
+    (typeof req.query.workflowId !== 'string' ||
+      !UUID_RE.test(req.query.workflowId))
+  ) {
+    res.status(400).json({ error: 'workflowId must be a UUID' });
+    return;
+  }
+  const workflowId =
+    typeof req.query.workflowId === 'string' ? req.query.workflowId : null;
+  const limit = parseLimitParam(req.query.limit, 100);
+  if (limit === null) {
+    res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
+    return;
+  }
+  const { rows } = await pool.query(
+    `SELECT ${deadGroupKeySql('r.workflow_id', 'le.error')} AS key,
+            r.workflow_id, w.name AS workflow_name, le.error AS last_error,
+            count(*)::int AS count,
+            count(*) FILTER (WHERE r.status IS DISTINCT FROM 'cancelled')::int
+              AS replayable_count,
+            min(j.attempts) AS min_attempts, max(j.attempts) AS max_attempts,
+            max(j.updated_at) AS newest_at, min(j.updated_at) AS oldest_at
+     FROM jobs j
+     ${JOB_RUN_JOIN}
+     ${LAST_ERROR_LATERAL}
+     WHERE j.status = 'dead'
+       AND ($1::uuid IS NULL OR r.workflow_id = $1::uuid)
+     GROUP BY r.workflow_id, w.name, le.error
+     ORDER BY count(*) DESC, max(j.updated_at) DESC,
+              w.name ASC NULLS LAST, le.error ASC NULLS LAST,
+              r.workflow_id ASC NULLS LAST
+     LIMIT $2`,
+    [workflowId, limit + 1],
+  );
+  // Truncation rides the header, so the same no-store rule as the
+  // paged lists applies: a cached response must never keep claiming
+  // truncation after the pile shrank to fit, or hide it after growth.
+  res.set('Cache-Control', 'no-store');
+  if (rows.length > limit) res.set('X-Truncated', 'true');
+  res.json(rows.slice(0, limit));
+}));
+
 app.get('/jobs/:id', handle(async (req, res) => {
   const unknown = unknownQueryParam(req, []);
   if (unknown !== null) {
@@ -1092,7 +1195,7 @@ app.get('/jobs/:id', handle(async (req, res) => {
 const JOB_LIST_SELECT = `
   SELECT j.id, j.queue, j.kind, j.status, j.attempts, j.max_attempts,
          j.replay_count, j.payload, j.claimed_by, j.created_at, j.updated_at,
-         j.cursor_ts, le.error AS last_error, r.workflow_id, w.name AS workflow_name
+         j.cursor_ts, le.error AS last_error, r.workflow_id, r.status AS run_status, w.name AS workflow_name
   FROM (
     SELECT *, ${cursorTsSql('updated_at')} AS cursor_ts FROM jobs
     WHERE ($1::text IS NULL OR status = $1)
@@ -1104,23 +1207,38 @@ const JOB_LIST_SELECT = `
          $10::uuid))
     ORDER BY updated_at DESC, id DESC LIMIT $11
   ) j
-  LEFT JOIN workflow_runs r ON r.id = CASE
-          WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          THEN (j.payload->>'runId')::uuid
-        END
-  LEFT JOIN workflows w ON w.id = r.workflow_id
-  LEFT JOIN LATERAL (
-    SELECT se.error FROM step_executions se
-    WHERE se.run_id = r.id
-      AND se.error IS NOT NULL
-    ORDER BY se.finished_at DESC NULLS LAST, se.step_index DESC
-    LIMIT 1
-  ) le ON true
+  ${JOB_RUN_JOIN}
+  ${LAST_ERROR_LATERAL}
   ORDER BY j.updated_at DESC, j.id DESC`;
+// The expand half of grouping (item 18): ?group=<key> narrows the list
+// to one workflow plus error group, the key GET /jobs/groups issued.
+// Group identity lives on the joined run and the last error, so this
+// shape joins before it pages, unlike the flat list above. The status
+// and workflowId filters still apply on top, so expanding a group the
+// operator then replays out of the pile reads as an empty list under
+// status=dead, not as jobs that came back. A key that names no group
+// is an empty list, the same answer a nonexistent workflowId gives.
+const JOB_GROUP_SELECT = `
+  SELECT j.id, j.queue, j.kind, j.status, j.attempts, j.max_attempts,
+         j.replay_count, j.payload, j.claimed_by, j.created_at, j.updated_at,
+         ${cursorTsSql('j.updated_at')} AS cursor_ts,
+         le.error AS last_error, r.workflow_id, r.status AS run_status, w.name AS workflow_name
+  FROM jobs j
+  ${JOB_RUN_JOIN}
+  ${LAST_ERROR_LATERAL}
+  WHERE ($1::text IS NULL OR j.status = $1)
+    AND ($2::uuid IS NULL OR lower(j.payload->>'runId') IN (
+      SELECT id::text FROM workflow_runs WHERE workflow_id = $2::uuid
+    ))
+    AND ($3::int IS NULL OR (j.updated_at, j.id) <
+      (make_timestamptz($3, $4, $5, $6, $7, $8, 'UTC') + ($9::int * INTERVAL '1 microsecond'),
+       $10::uuid))
+    AND ${deadGroupKeySql('r.workflow_id', 'le.error')} = $12
+  ORDER BY j.updated_at DESC, j.id DESC LIMIT $11`;
 app.get('/jobs', handle(async (req, res) => {
   // Strict like batch replay: a typo'd parameter silently ignored would
   // show the operator a wider pile than the one they asked for.
-  const unknown = unknownQueryParam(req, ['status', 'workflowId', 'limit', 'cursor']);
+  const unknown = unknownQueryParam(req, ['status', 'workflowId', 'limit', 'cursor', 'group']);
   if (unknown !== null) {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
@@ -1156,9 +1274,48 @@ app.get('/jobs', handle(async (req, res) => {
       return;
     }
   }
-  const { rows } = await pool.query(JOB_LIST_SELECT, [
-    status ?? null, workflowId, ...cursorParams(cursor), limit + 1,
-  ]);
+  if (
+    req.query.group !== undefined &&
+    (typeof req.query.group !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(req.query.group))
+  ) {
+    res.status(400).json({ error: 'group must be a group key from GET /jobs/groups' });
+    return;
+  }
+  const group = typeof req.query.group === 'string' ? req.query.group : null;
+  const { rows } = group === null
+    ? await pool.query(JOB_LIST_SELECT, [
+        status ?? null, workflowId, ...cursorParams(cursor), limit + 1,
+      ])
+    : await pool.query(JOB_GROUP_SELECT, [
+        status ?? null, workflowId, ...cursorParams(cursor), limit + 1, group,
+      ]);
+  if (status === 'dead') {
+    // Exact pile size and replayable size for this scope ride the
+    // headers, so the UI count and the Replay all label never promise
+    // jobs a replay cannot touch: dead jobs of cancelled runs stay
+    // dead forever, and a window size is not a pile size. The group
+    // filter does not narrow these counts; they describe the scope
+    // batch replay would drain. Same cancelled exclusion as batch
+    // replay, matched as lowercased payload text so poison payloads
+    // count as replayable, which they are.
+    const { rows: counts } = await pool.query(
+      `SELECT count(*)::int AS total,
+              count(*) FILTER (
+                WHERE coalesce(lower(payload->>'runId'), '') NOT IN (
+                  SELECT id::text FROM workflow_runs WHERE status = 'cancelled'
+                )
+              )::int AS replayable
+       FROM jobs
+       WHERE status = 'dead'
+         AND ($1::uuid IS NULL OR lower(payload->>'runId') IN (
+           SELECT id::text FROM workflow_runs WHERE workflow_id = $1::uuid
+         ))`,
+      [workflowId],
+    );
+    res.set('X-Total-Count', String(counts[0].total));
+    res.set('X-Replayable-Count', String(counts[0].replayable));
+  }
   const page = sendPageCursor(res, rows, limit);
   // cursor_ts is page machinery, not row data, so it stays off the wire.
   res.json(page.map(({ cursor_ts: _cursorTs, ...r }) => r));

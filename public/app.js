@@ -48,7 +48,14 @@ const state = {
   deadDepth: 100, deadHasMore: false, deadLoadingMore: false,
   deadMoreError: false, deadSeq: 0, deadLoadSeq: 0, deadCount: 0,
   deadLens: null, deadHtml: null, deadPressed: false, deadPending: false,
-  deadFocusIntent: null,
+  deadFocusIntent: null, deadShown: 0,
+  // Dead-letter grouping is the default view: one row per workflow
+  // plus error with a count, because after an outage the pile is one
+  // failure repeated, and the flat list makes the operator read it
+  // hundreds of times. All jobs stays one tap away and pages every
+  // job. One group expands at a time; its key survives the tick, so
+  // the expanded jobs refresh in place instead of collapsing.
+  deadView: 'grouped', deadGroupDepth: 100, deadGroupKey: null, deadGroupJobDepth: 10,
   // Last rendered metrics rows and selection, so an unchanged tick
   // skips the rebuild: rebuilding under a finger or a held Space key
   // destroys the pressed button before release and eats the tap.
@@ -104,7 +111,13 @@ async function apiPage(path) {
   const res = await fetch(path, { headers: { 'content-type': 'application/json' } });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `request failed: ${res.status}`);
-  return { data, nextCursor: res.headers.get('x-next-cursor') };
+  return {
+    data,
+    nextCursor: res.headers.get('x-next-cursor'),
+    truncated: res.headers.get('x-truncated') === 'true',
+    totalCount: res.headers.get('x-total-count'),
+    replayableCount: res.headers.get('x-replayable-count'),
+  };
 }
 
 function pill(status) {
@@ -863,21 +876,48 @@ function wfLabel(w) {
 
 function wireDeadFilter(el) {
   const sel = el.querySelector('#deadWfFilter');
-  if (!sel) return;
-  sel.addEventListener('change', () => {
-    if (state.replayingAll) {
-      sel.value = state.deadWf;
-      return;
-    }
-    state.deadWf = sel.value;
-    // A new scope starts at the first page again: depth loaded under
-    // the old filter would bury this workflow's newest deaths under
-    // pages of its history, the run list lens rule.
-    resetDeadDepth();
-    // Force: the select keeps focus after a change, and the focus guard
-    // exists for the tick, not for the operator's own change.
-    refreshDead(true).catch(() => {});
-  });
+  if (sel) {
+    sel.addEventListener('change', () => {
+      if (state.replayingAll) {
+        sel.value = state.deadWf;
+        return;
+      }
+      state.deadWf = sel.value;
+      // A new scope starts at the first page again: depth loaded under
+      // the old filter would bury this workflow's newest deaths under
+      // pages of its history, the run list lens rule. The expanded
+      // group belonged to the old scope, so it collapses too.
+      resetDeadDepth();
+      state.deadGroupKey = null;
+      // Force: the select keeps focus after a change, and the focus guard
+      // exists for the tick, not for the operator's own change.
+      refreshDead(true).catch(() => {});
+    });
+  }
+  const view = el.querySelector('#deadView');
+  if (view) {
+    view.addEventListener('change', () => {
+      if (state.replayingAll) {
+        view.value = state.deadView;
+        return;
+      }
+      state.deadView = view.value;
+      resetDeadDepth();
+      refreshDead(true).catch(() => {});
+    });
+  }
+}
+
+function deadViewHtml() {
+  return `<select id="deadView" class="dead-view" aria-label="Dead letter view">
+           <option value="grouped"${state.deadView === 'grouped' ? ' selected' : ''}>Grouped</option>
+           <option value="all"${state.deadView === 'all' ? ' selected' : ''}>All jobs</option>
+         </select>`;
+}
+
+function deadControlFocused() {
+  const id = document.activeElement?.id;
+  return id === 'deadWfFilter' || id === 'deadView';
 }
 
 function deadFilterHtml(deadWf, show) {
@@ -897,6 +937,7 @@ function deadFilterHtml(deadWf, show) {
 
 function resetDeadDepth() {
   state.deadDepth = 100;
+  state.deadGroupDepth = 100;
   state.deadHasMore = false;
   state.deadLoadingMore = false;
   state.deadMoreError = false;
@@ -905,13 +946,43 @@ function resetDeadDepth() {
   state.deadFocusIntent = null;
 }
 
+// One dead job row, shared by the flat list and an expanded group so
+// the two can never drift: tap opens the run, Replay revives the job.
+// Inside a group the workflow and error are the group header, so the
+// row drops both instead of repeating them on every job.
+function deadJobRowHtml(j, deadWf, inGroup = false) {
+  const runId = typeof j.payload?.runId === 'string' ? j.payload.runId : '';
+  const openable = j.workflow_id && /^[0-9a-f-]{36}$/i.test(runId);
+  return `<div class="row"${openable ? ` data-wf="${esc(j.workflow_id)}" data-run="${esc(runId)}" title="Open run"` : ''}>
+        <div class="grow">
+          <div class="name mono">${esc(j.id.slice(0, 8))}${j.kind !== 'workflow_run' ? ` &middot; ${esc(j.kind)}` : ''}</div>
+          <div class="sub">${!inGroup && !deadWf && j.workflow_name ? `${esc(wfLabel({ id: j.workflow_id, name: j.workflow_name }))} &middot; ` : ''}${inGroup ? '' : `${esc(j.attempts)} attempt${j.attempts === 1 ? '' : 's'} &middot; `}<span class="keep">${fmtTimeShort(j.updated_at)}</span>${j.run_status === 'cancelled' ? ' &middot; cancelled run' : ''}</div>
+          ${!inGroup && j.last_error ? `<div class="sub" title="${esc(j.last_error)}">${esc(j.last_error)}</div>` : ''}
+        </div>
+        ${j.run_status === 'cancelled' ? '' : `<button class="ghost replayBtn" data-job="${esc(j.id)}">Replay</button>`}
+      </div>`;
+}
+
+// Group death span as one range: "Dec 20, 11:23 AM to 4:10 PM" on one
+// day, full dates when the span crosses days, one time when every
+// death shares the instant.
+function fmtRange(oldest, newest) {
+  if (!oldest || oldest === newest) return fmtTimeShort(newest);
+  const o = new Date(oldest);
+  const n = new Date(newest);
+  if (o.toDateString() === n.toDateString()) {
+    return `${fmtTimeShort(oldest)} to ${n.toLocaleString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+  }
+  return `${fmtTimeShort(oldest)} to ${fmtTimeShort(newest)}`;
+}
+
 async function refreshDead(force = false, opts = {}) {
   // While a Replay all drain runs, the 5s tick must not rebuild the list
   // with a fresh enabled button and let a second drain start.
   if (state.replayingAll) return;
   // The tick rebuild would destroy the filter select mid-use: skip while
   // it has focus, the next tick after blur refreshes the list.
-  if (!force && document.activeElement?.id === 'deadWfFilter') return;
+  if (!force && deadControlFocused()) return;
   // A finger or Space key is down on a list button: rebuilding now
   // would destroy it before release and eat the tap. Defer to the
   // release handler, like refreshRuns does.
@@ -921,13 +992,45 @@ async function refreshDead(force = false, opts = {}) {
   }
   const seq = ++state.deadSeq;
   const deadWf = state.deadWf;
-  const depth = state.deadDepth;
-  let jobs;
-  let nextCursor;
+  const view = state.deadView;
+  const lens = `${deadWf}|${view}`;
+  const depth = view === 'grouped' ? state.deadGroupDepth : state.deadDepth;
+  let jobs = [];
+  let groups = null;
+  let groupJobs = [];
+  let nextCursor = null;
+  let truncated = false;
+  let totalCount = null;
+  let replayableCount = null;
   try {
-    const params = new URLSearchParams({ status: 'dead', limit: String(depth) });
-    if (deadWf) params.set('workflowId', deadWf);
-    ({ data: jobs, nextCursor } = await apiPage(`/jobs?${params}`));
+    if (view === 'grouped') {
+      const params = new URLSearchParams({ limit: String(depth) });
+      if (deadWf) params.set('workflowId', deadWf);
+      ({ data: groups, truncated } = await apiPage(`/jobs/groups?${params}`));
+      // The expanded group refreshes with the tick. A group that left
+      // the pile, or fell past the shown depth, collapses instead of
+      // stranding an expansion with no row to close it from.
+      const expanded = groups.find((g) => g.key === state.deadGroupKey);
+      // Only a current fetch may collapse: a stale response from the
+      // previous scope landing after the operator expanded a group in
+      // the new scope must not null their expansion.
+      if (state.deadGroupKey && !expanded &&
+          seq === state.deadSeq && state.deadWf === deadWf &&
+          state.deadView === view) {
+        state.deadGroupKey = null;
+      }
+      if (expanded) {
+        const gp = new URLSearchParams({
+          status: 'dead', limit: '500', group: expanded.key,
+        });
+        ({ data: groupJobs } = await apiPage(`/jobs?${gp}`));
+      }
+    } else {
+      const params = new URLSearchParams({ status: 'dead', limit: String(depth) });
+      if (deadWf) params.set('workflowId', deadWf);
+      ({ data: jobs, nextCursor, totalCount, replayableCount } =
+        await apiPage(`/jobs?${params}`));
+    }
   } catch (err) {
     // A failed fetch must not leave the previous scope's rows under
     // the new filter, reading as if they matched. When the list on
@@ -936,67 +1039,100 @@ async function refreshDead(force = false, opts = {}) {
     // the list too, and its button carries the error.
     if (!opts.preserveOnError &&
         seq === state.deadSeq && state.deadWf === deadWf &&
-        state.deadLens !== deadWf) {
+        state.deadView === view &&
+        state.deadLens !== lens) {
       // The filter select stays: an operator who just changed scope
       // into a failing fetch must still be able to change it back
       // without waiting for a tick to succeed.
       const el = $('deadList');
-      const filterFocused = document.activeElement?.id === 'deadWfFilter';
+      const focusedId = deadControlFocused() ? document.activeElement.id : null;
       const filterHtml = deadFilterHtml(deadWf, state.deadCount > 0 || !!deadWf);
       el.innerHTML =
-        (filterHtml ? `<div class="row dead-head" style="padding:0 8px 10px 0">${filterHtml}</div>` : '') +
+        `<div class="row dead-head" style="padding:0 8px 10px 8px">${deadViewHtml()}${filterHtml}</div>` +
         '<p class="empty">Could not load dead jobs. Retrying.</p>';
       state.deadHtml = null;
       wireDeadFilter(el);
-      if (filterFocused) el.querySelector('#deadWfFilter')?.focus({ preventScroll: true });
+      if (focusedId) el.querySelector(`#${focusedId}`)?.focus({ preventScroll: true });
     }
     throw err;
   }
   // A tick fetch already in flight when the drain started, or when the
   // filter changed, resolves here: do not rebuild with stale scope.
-  if (seq !== state.deadSeq || state.replayingAll || state.deadWf !== deadWf) return;
-  if (!force && document.activeElement?.id === 'deadWfFilter') return;
-  state.deadHasMore = nextCursor !== null;
-  state.deadCount = jobs.length;
-  state.deadLens = deadWf;
+  if (seq !== state.deadSeq || state.replayingAll || state.deadWf !== deadWf ||
+      state.deadView !== view) return;
+  if (!force && deadControlFocused()) return;
+  const grouped = view === 'grouped';
+  state.deadHasMore = grouped ? truncated : nextCursor !== null;
+  // Grouped, the count is the sum over shown groups: exact when every
+  // group fits, a floor with a plus when smaller groups are cut off.
+  // Flat, the exact pile size rides the X-Total-Count header. Replay
+  // all promises only replayable jobs: dead jobs of cancelled runs
+  // stay dead forever, so they count in the pile, never in the label.
+  const total = grouped
+    ? groups.reduce((sum, g) => sum + g.count, 0)
+    : Number(totalCount ?? jobs.length);
+  const replayable = grouped
+    ? groups.reduce((sum, g) => sum + g.replayable_count, 0)
+    : Number(replayableCount ?? total);
+  const replayablePlus = grouped && truncated;
+  state.deadCount = total;
+  state.deadShown = grouped ? groups.length : jobs.length;
+  state.deadLens = lens;
   const el = $('deadList');
   const selectedWf = state.workflows.find((w) => w.id === deadWf);
   // The filter select shows whenever there is a pile to scope, and stays
   // while a filter is active so an empty filtered pile can be unscoped.
-  const filterHtml = deadFilterHtml(deadWf, jobs.length > 0 || !!deadWf);
-  // The count is exact only on the last page: with a next cursor the
-  // pile is bigger than the window, and the label says so instead of
-  // claiming the window is the pile, which the old 100 cap did.
-  const countLabel = state.deadHasMore
-    ? `${jobs.length}+ dead jobs`
-    : `${jobs.length} dead ${jobs.length === 1 ? 'job' : 'jobs'}`;
-  const html = jobs.length === 0
-    ? (filterHtml ? `<div class="row" style="padding:0 8px 10px 0">${filterHtml}</div>` : '') +
-      `<p class="empty">${deadWf ? 'No dead jobs for this workflow.' : 'No dead jobs.'}</p>`
-    : `<div class="row dead-head" style="padding:0 8px 10px 0">
-       <div class="sub keep">${countLabel}</div>
+  const filterHtml = deadFilterHtml(deadWf, total > 0 || !!deadWf);
+  const countLabel = grouped && truncated
+    ? `${total}+ dead jobs`
+    : `${total} dead ${total === 1 ? 'job' : 'jobs'}`;
+  const replayLabel = `${replayable}${replayablePlus ? '+' : ''} dead ${replayable === 1 && !replayablePlus ? 'job' : 'jobs'}`;
+  const headHtml = `<div class="row dead-head" style="padding:0 8px 10px 8px">
+       <div class="sub keep dead-count">${countLabel}</div>
+       ${deadViewHtml()}
        ${filterHtml}
-       <button class="ghost" id="replayAllBtn">Replay all (${state.deadHasMore ? `${jobs.length}+` : jobs.length})</button>
-     </div>` +
-    jobs
-      .map((j) => {
-        const runId = typeof j.payload?.runId === 'string' ? j.payload.runId : '';
-        const openable = j.workflow_id && /^[0-9a-f-]{36}$/i.test(runId);
-        return `<div class="row"${openable ? ` data-wf="${esc(j.workflow_id)}" data-run="${esc(runId)}" title="Open run"` : ''}>
-        <div class="grow">
-          <div class="name mono">${esc(j.id.slice(0, 8))}${j.kind !== 'workflow_run' ? ` &middot; ${esc(j.kind)}` : ''}</div>
-          <div class="sub">${!deadWf && j.workflow_name ? `${esc(wfLabel({ id: j.workflow_id, name: j.workflow_name }))} &middot; ` : ''}${esc(j.attempts)} attempts &middot; <span class="keep">${fmtTimeShort(j.updated_at)}</span></div>
-          ${j.last_error ? `<div class="sub" title="${esc(j.last_error)}">${esc(j.last_error)}</div>` : ''}
+       ${replayable > 0 || replayablePlus
+         ? `<button class="ghost" id="replayAllBtn">Replay all (${replayable}${replayablePlus ? '+' : ''})</button>`
+         : ''}
+     </div>`;
+  const moreHtml = state.deadHasMore && depth < 500
+    ? `<button class="ghost moreDeadBtn"${state.deadLoadingMore ? ' disabled' : ''}>${state.deadLoadingMore ? 'Loading...' : state.deadMoreError ? 'Could not load more. Try again' : grouped ? 'Show more groups' : 'Show older dead jobs'}</button>`
+    : state.deadHasMore
+      ? `<p class="empty">${grouped ? 'Showing the 500 largest groups.' : 'Showing the newest 500 dead jobs.'}</p>`
+      : '';
+  const groupHtml = (g) => {
+    const expanded = g.key === state.deadGroupKey;
+    const name = g.workflow_name
+      ? wfLabel({ id: g.workflow_id, name: g.workflow_name })
+      : 'No workflow';
+    return `<div class="row dead-group">
+        <div class="dead-group-head">
+          <div class="name">${esc(name)} <span class="pill dead">${esc(g.count)}</span></div>
+          <button class="ghost groupBtn" data-group="${esc(g.key)}" aria-expanded="${expanded}">${expanded ? 'Hide jobs' : 'Show jobs'}</button>
         </div>
-        <button class="ghost replayBtn" data-job="${esc(j.id)}">Replay</button>
-      </div>`;
-      })
-      .join('') +
-    (state.deadHasMore && depth < 500
-      ? `<button class="ghost moreDeadBtn"${state.deadLoadingMore ? ' disabled' : ''}>${state.deadLoadingMore ? 'Loading...' : state.deadMoreError ? 'Could not load older dead jobs. Try again' : 'Show older dead jobs'}</button>`
-      : state.deadHasMore
-        ? '<p class="empty">Showing the newest 500 dead jobs.</p>'
+        <div class="sub" title="${esc(g.last_error ?? '')}">${esc(g.last_error === null ? 'No error recorded' : g.last_error === '' ? 'Empty error recorded' : g.last_error)}</div>
+        <div class="sub">${g.min_attempts === g.max_attempts ? `${esc(g.min_attempts)} attempt${g.min_attempts === 1 ? '' : 's'} each` : `${esc(g.min_attempts)} to ${esc(g.max_attempts)} attempts`} &middot; ${esc(fmtRange(g.oldest_at, g.newest_at))}</div>
+      </div>` +
+      (expanded
+        ? `<div class="dead-group-jobs">` +
+          groupJobs.slice(0, state.deadGroupJobDepth)
+            .map((j) => deadJobRowHtml(j, deadWf, true)).join('') +
+          (groupJobs.length > state.deadGroupJobDepth
+            ? `<button class="ghost moreGroupJobsBtn">Show more jobs (${groupJobs.length - state.deadGroupJobDepth} more)</button>`
+            : g.count > groupJobs.length
+              ? `<p class="empty">Showing the newest ${groupJobs.length} of ${g.count} jobs in this group.</p>`
+              : '') +
+          `</div>`
         : '');
+  };
+  const html = total === 0
+    ? `<div class="row dead-head" style="padding:0 8px 10px 8px">${deadViewHtml()}${filterHtml}</div>` +
+      `<p class="empty">${deadWf ? 'No dead jobs for this workflow.' : 'No dead jobs.'}</p>`
+    : headHtml +
+      (grouped
+        ? groups.map(groupHtml).join('')
+        : jobs.map((j) => deadJobRowHtml(j, deadWf)).join('')) +
+      moreHtml;
   // Unchanged tick: leave the DOM alone, so a held press, keyboard
   // focus, and text selection survive the 5s refresh.
   if (html === state.deadHtml) return;
@@ -1025,7 +1161,13 @@ async function refreshDead(force = false, opts = {}) {
         ? '#replayAllBtn'
         : active.dataset?.job
           ? `.replayBtn[data-job="${active.dataset.job}"]`
-          : null
+          : active.classList.contains('moreGroupJobsBtn')
+            ? '.moreGroupJobsBtn'
+            : active.dataset?.group
+              ? `.groupBtn[data-group="${active.dataset.group}"]`
+            : deadControlFocused()
+              ? `#${active.id}`
+              : null
     : null;
   const focusLost = !active || active === document.body;
   const focusSel = activeSel ??
@@ -1033,9 +1175,13 @@ async function refreshDead(force = false, opts = {}) {
       ? '.moreDeadBtn'
       : focusLost && intent === 'all'
         ? '#replayAllBtn'
-        : focusLost && intent
-          ? `.replayBtn[data-job="${intent}"]`
-          : null);
+        : focusLost && intent === 'groupmore'
+          ? '.moreGroupJobsBtn'
+          : focusLost && intent?.startsWith('group:')
+          ? `.groupBtn[data-group="${intent.slice(6)}"]`
+          : focusLost && intent
+            ? `.replayBtn[data-job="${intent}"]`
+            : null);
   el.innerHTML = html;
   state.deadHtml = html;
   wireDeadFilter(el);
@@ -1058,10 +1204,31 @@ async function refreshDead(force = false, opts = {}) {
   el.querySelector('.moreDeadBtn')?.addEventListener('click', () => {
     showOlderDead().catch(() => {});
   });
+  el.querySelectorAll('.groupBtn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (state.replayingAll) return;
+      if (document.activeElement === btn) {
+        state.deadFocusIntent = `group:${btn.dataset.group}`;
+      }
+      state.deadGroupKey =
+        state.deadGroupKey === btn.dataset.group ? null : btn.dataset.group;
+      state.deadGroupJobDepth = 10;
+      state.deadHtml = null;
+      refreshDead(true).catch(() => { state.deadFocusIntent = null; });
+    });
+  });
+  el.querySelector('.moreGroupJobsBtn')?.addEventListener('click', (event) => {
+    if (document.activeElement === event.currentTarget) {
+      state.deadFocusIntent = 'groupmore';
+    }
+    state.deadGroupJobDepth = Math.min(500, state.deadGroupJobDepth + 50);
+    state.deadHtml = null;
+    refreshDead(true).catch(() => { state.deadFocusIntent = null; });
+  });
   $('replayAllBtn')?.addEventListener('click', async (event) => {
     const btn = event.currentTarget;
     const scope = deadWf ? ` for ${selectedWf ? wfLabel(selectedWf) : 'this workflow'}` : '';
-    if (!confirm(`Replay ${countLabel}${scope}?`)) return;
+    if (!confirm(`Replay ${replayLabel}${scope}?`)) return;
     if (document.activeElement === btn) state.deadFocusIntent = 'all';
     btn.disabled = true;
     state.replayingAll = true;
@@ -1069,7 +1236,9 @@ async function refreshDead(force = false, opts = {}) {
     // the card cannot claim a different scope than the one replaying.
     const sel = el.querySelector('#deadWfFilter');
     if (sel) sel.disabled = true;
-    el.querySelectorAll('.replayBtn, .moreDeadBtn').forEach((b) => { b.disabled = true; });
+    const viewSel = el.querySelector('#deadView');
+    if (viewSel) viewSel.disabled = true;
+    el.querySelectorAll('.replayBtn, .moreDeadBtn, .groupBtn, .moreGroupJobsBtn').forEach((b) => { b.disabled = true; });
     try {
       // Drain in bounded batches of 100 until the pile is empty. Stop if
       // a batch replays nothing (the rest are locked by another replay),
@@ -1131,7 +1300,9 @@ async function refreshDead(force = false, opts = {}) {
         ? 'more'
         : focusSel === '#replayAllBtn'
           ? 'all'
-          : target.dataset.job;
+          : target.dataset.group
+            ? `group:${target.dataset.group}`
+            : target.dataset.job;
     } else $('deadTitle').focus({ preventScroll: true });
   }
 }
@@ -1142,12 +1313,15 @@ async function refreshDead(force = false, opts = {}) {
 // go stale. On failure the depth rolls back so the button retries
 // the same page instead of silently skipping it.
 async function showOlderDead() {
-  if (state.replayingAll || state.deadLoadingMore || !state.deadHasMore || state.deadDepth >= 500) return;
+  const grouped = state.deadView === 'grouped';
+  const depthKey = grouped ? 'deadGroupDepth' : 'deadDepth';
+  if (state.replayingAll || state.deadLoadingMore || !state.deadHasMore || state[depthKey] >= 500) return;
   const deadWf = state.deadWf;
+  const view = state.deadView;
   const loadSeq = ++state.deadLoadSeq;
   state.deadLoadingMore = true;
   state.deadMoreError = false;
-  state.deadDepth = Math.min(500, state.deadDepth + 100);
+  state[depthKey] = Math.min(500, state[depthKey] + 100);
   const btn = document.querySelector('#deadList .moreDeadBtn');
   if (btn && document.activeElement === btn) state.deadFocusIntent = 'more';
   if (btn) {
@@ -1164,9 +1338,9 @@ async function showOlderDead() {
     // have succeeded while this one failed, and rolling back then
     // would shrink a list that already grew.
     if (loadSeq === state.deadLoadSeq &&
-        state.deadWf === deadWf &&
-        state.deadCount <= state.deadDepth - 100) {
-      state.deadDepth = Math.max(100, state.deadDepth - 100);
+        state.deadWf === deadWf && state.deadView === view &&
+        state.deadShown <= state[depthKey] - 100) {
+      state[depthKey] = Math.max(100, state[depthKey] - 100);
       state.deadMoreError = true;
     } else {
       failed = false;
@@ -1181,7 +1355,8 @@ async function showOlderDead() {
     // unlock it mid-drain, and a click then would grow the depth
     // silently under the drain. The post-drain refresh renders the
     // button state fresh.
-    if (loadSeq === state.deadLoadSeq && state.deadWf === deadWf && !state.replayingAll) {
+    if (loadSeq === state.deadLoadSeq && state.deadWf === deadWf &&
+        state.deadView === view && !state.replayingAll) {
       // A tick that rendered mid-load left a disabled Loading button
       // as the last render, and this refresh may have been superseded
       // by that tick, so nothing re-renders until the next tick.
@@ -1190,8 +1365,8 @@ async function showOlderDead() {
       if (done && done.textContent === 'Loading...') {
         done.disabled = false;
         done.textContent = failed
-          ? 'Could not load older dead jobs. Try again'
-          : 'Show older dead jobs';
+          ? 'Could not load more. Try again'
+          : grouped ? 'Show more groups' : 'Show older dead jobs';
       }
       if (state.deadFocusIntent === 'more') {
         const lost = !document.activeElement || document.activeElement === document.body;
@@ -1440,7 +1615,7 @@ $('metricsSort').addEventListener('change', (e) => {
 // refresh.
 {
   const el = $('deadList');
-  const isBtn = (t) => t.closest?.('.moreDeadBtn, .replayBtn, #replayAllBtn, .row[data-run]');
+  const isBtn = (t) => t.closest?.('.moreDeadBtn, .replayBtn, .groupBtn, .moreGroupJobsBtn, #replayAllBtn, .row[data-run]');
   const release = () => {
     if (!state.deadPressed) return;
     state.deadPressed = false;
