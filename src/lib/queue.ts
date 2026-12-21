@@ -358,6 +358,44 @@ export interface BatchReplayResult {
 }
 
 /**
+ * Dead-letter group identity (phase 4, items 18 and 19): a group is
+ * one workflow plus one last error. The key is a SHA-256 of the
+ * workflow id and the exact error text, length-prefixed so null,
+ * empty, and separator-carrying errors can never collide in the
+ * encoding. Hashing in SQL keeps one definition of group identity
+ * for the grouping query, the expand filter, and group replay, so
+ * they cannot drift. The error itself cannot ride in a query string:
+ * it can be long, null, or full of characters a URL would mangle,
+ * and the workflow can be absent (a poison payload).
+ */
+export function deadGroupKeySql(workflowId: string, lastError: string): string {
+  return `encode(sha256(convert_to(
+    'W' || coalesce(${workflowId}::text, '-') ||
+    '|E' || CASE WHEN ${lastError} IS NULL THEN 'N'
+                 ELSE 'S' || octet_length(${lastError}) || ':' || ${lastError} END,
+    'UTF8')), 'hex')`;
+}
+
+// The joins that put a job in its group: the run its payload names
+// (a non-UUID runId joins to nothing, the poison rule) and that
+// run's newest step error, finished_at descending with nulls last,
+// then step_index descending. Migration 019 indexes exactly this
+// order. Shared by the grouping and expand queries in the API and
+// by group replay below.
+export const JOB_GROUP_JOINS = `
+  LEFT JOIN workflow_runs r ON r.id = CASE
+          WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          THEN (j.payload->>'runId')::uuid
+        END
+  LEFT JOIN LATERAL (
+    SELECT se.error FROM step_executions se
+    WHERE se.run_id = r.id
+      AND se.error IS NOT NULL
+    ORDER BY se.finished_at DESC NULLS LAST, se.step_index DESC
+    LIMIT 1
+  ) le ON true`;
+
+/**
  * Batch dead-letter replay (phase 4, item 4).
  *
  * The single-job replay above is the right tool for one poison job. It is
@@ -392,23 +430,40 @@ export interface BatchReplayResult {
  * instead of regex-checking every dead job in the pile. `remaining`
  * counts only the filtered pile, so a drain loop scoped to one workflow
  * terminates on its own pile, not on everybody else's.
+ *
+ * A group key narrows the pile further (phase 4, item 19): one
+ * workflow plus one last error, the group GET /jobs/groups issued.
+ * After grouping showed the pile is a handful of distinct failures,
+ * replaying all of it because one downstream recovered would burn
+ * retry budgets on failures whose cause is still broken. The pick
+ * and the remaining count evaluate the same group identity the
+ * grouping query does, so what the operator saw is what replays: a
+ * job whose newest error moved it to another group since the key was
+ * issued is not swept up by the old key. Group and workflowId
+ * combine like they do on GET /jobs; a mismatching pair is an empty
+ * pile. The group scope joins every dead job to its run and last
+ * error before the limit applies, the same cost the grouping query
+ * already pays per tick, bounded by the batch size on the way out.
  */
 export async function replayDeadJobs(
   limit: number,
   workflowId: string | null = null,
+  groupKey: string | null = null,
 ): Promise<BatchReplayResult> {
-  return retryOnDeadlock(() => replayDeadJobsOnce(limit, workflowId));
+  return retryOnDeadlock(() => replayDeadJobsOnce(limit, workflowId, groupKey));
 }
 
 async function replayDeadJobsOnce(
   limit: number,
   workflowId: string | null = null,
+  groupKey: string | null = null,
 ): Promise<BatchReplayResult> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const { rows: pickedAll } = await client.query(
       `SELECT j.id, j.payload FROM jobs j
+       ${groupKey === null ? '' : JOB_GROUP_JOINS}
        WHERE j.status = 'dead'
          AND coalesce(lower(j.payload->>'runId'), '') NOT IN (
            SELECT r.id::text FROM workflow_runs r WHERE r.status = 'cancelled'
@@ -416,10 +471,11 @@ async function replayDeadJobsOnce(
          AND ($2::uuid IS NULL OR lower(j.payload->>'runId') IN (
            SELECT r.id::text FROM workflow_runs r WHERE r.workflow_id = $2::uuid
          ))
+         ${groupKey === null ? '' : `AND ${deadGroupKeySql('r.workflow_id', 'le.error')} = $3`}
        ORDER BY j.updated_at ASC, j.id ASC
        LIMIT $1
        FOR UPDATE OF j SKIP LOCKED`,
-      [limit, workflowId],
+      groupKey === null ? [limit, workflowId] : [limit, workflowId, groupKey],
     );
     // Lock every picked job's run row before deciding (see single
     // replay): the pick's cancelled-run exclusion is a snapshot, and a
@@ -488,14 +544,16 @@ async function replayDeadJobsOnce(
     }
     const { rows: rem } = await client.query(
       `SELECT COUNT(*) AS n FROM jobs j
+       ${groupKey === null ? '' : JOB_GROUP_JOINS}
        WHERE j.status = 'dead'
          AND coalesce(lower(j.payload->>'runId'), '') NOT IN (
            SELECT r.id::text FROM workflow_runs r WHERE r.status = 'cancelled'
          )
          AND ($1::uuid IS NULL OR lower(j.payload->>'runId') IN (
            SELECT r.id::text FROM workflow_runs r WHERE r.workflow_id = $1::uuid
-         ))`,
-      [workflowId],
+         ))
+         ${groupKey === null ? '' : `AND ${deadGroupKeySql('r.workflow_id', 'le.error')} = $2`}`,
+      groupKey === null ? [workflowId] : [workflowId, groupKey],
     );
     // Notify inside the transaction, delivered on commit (see single replay).
     const queues = [...new Set(rows.map((r) => r.queue as string))];

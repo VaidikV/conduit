@@ -186,7 +186,21 @@
   button.moreGroupJobsBtn { width: 100%; margin: 8px 0; }
   .dead-group { cursor: default; display: block; margin: 0; border-radius: 0; padding-left: 0; padding-right: 0; }
   .dead-group-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .dead-group-head .name { min-width: 0; }
+  .dead-group-head .name { min-width: 0; display: flex; align-items: center; gap: 6px; }
+  /* The name truncates, the count pill never does: at 320px with two
+     buttons in the row, a long name used to ellipsis the pill away. */
+  .dead-group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .dead-group-head .pill { flex: none; }
+  /* Replay and Show jobs sit together at the right edge; the name
+     truncates before either button shrinks below a tap target. */
+  .dead-group-actions { display: flex; gap: 8px; flex: none; margin-left: auto; }
+  /* Narrow screens: the head wraps instead of crushing the name to
+     two letters between the pill and the two buttons. */
+  .dead-group-head { flex-wrap: wrap; }
+  /* Basis auto is the name at full width, so the buttons wrap to
+     their own line exactly when sharing the line would truncate
+     the name, and stay inline when it fits whole. */
+  .dead-group-head .name { flex: 1 1 auto; }
   input, textarea {
     font: inherit;
     font-size: 14px;

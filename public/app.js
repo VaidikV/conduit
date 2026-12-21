@@ -1107,8 +1107,11 @@ async function refreshDead(force = false, opts = {}) {
       : 'No workflow';
     return `<div class="row dead-group">
         <div class="dead-group-head">
-          <div class="name">${esc(name)} <span class="pill dead">${esc(g.count)}</span></div>
-          <button class="ghost groupBtn" data-group="${esc(g.key)}" aria-expanded="${expanded}">${expanded ? 'Hide jobs' : 'Show jobs'}</button>
+          <div class="name"><span class="dead-group-name">${esc(name)}</span><span class="pill dead">${esc(g.count)}</span></div>
+          <div class="dead-group-actions">
+            ${g.replayable_count > 0 ? `<button class="ghost groupReplayBtn" data-group="${esc(g.key)}" data-count="${esc(g.replayable_count)}">Replay (${esc(g.replayable_count)})</button>` : ''}
+            <button class="ghost groupBtn" data-group="${esc(g.key)}" aria-expanded="${expanded}">${expanded ? 'Hide jobs' : 'Show jobs'}</button>
+          </div>
         </div>
         <div class="sub" title="${esc(g.last_error ?? '')}">${esc(g.last_error === null ? 'No error recorded' : g.last_error === '' ? 'Empty error recorded' : g.last_error)}</div>
         <div class="sub">${g.min_attempts === g.max_attempts ? `${esc(g.min_attempts)} attempt${g.min_attempts === 1 ? '' : 's'} each` : `${esc(g.min_attempts)} to ${esc(g.max_attempts)} attempts`} &middot; ${esc(fmtRange(g.oldest_at, g.newest_at))}</div>
@@ -1163,8 +1166,10 @@ async function refreshDead(force = false, opts = {}) {
           ? `.replayBtn[data-job="${active.dataset.job}"]`
           : active.classList.contains('moreGroupJobsBtn')
             ? '.moreGroupJobsBtn'
-            : active.dataset?.group
-              ? `.groupBtn[data-group="${active.dataset.group}"]`
+            : active.classList.contains('groupReplayBtn')
+              ? `.groupReplayBtn[data-group="${active.dataset.group}"]`
+              : active.dataset?.group
+                ? `.groupBtn[data-group="${active.dataset.group}"]`
             : deadControlFocused()
               ? `#${active.id}`
               : null
@@ -1177,8 +1182,10 @@ async function refreshDead(force = false, opts = {}) {
         ? '#replayAllBtn'
         : focusLost && intent === 'groupmore'
           ? '.moreGroupJobsBtn'
-          : focusLost && intent?.startsWith('group:')
-          ? `.groupBtn[data-group="${intent.slice(6)}"]`
+          : focusLost && intent?.startsWith('groupreplay:')
+            ? `.groupReplayBtn[data-group="${intent.slice(12)}"]`
+            : focusLost && intent?.startsWith('group:')
+              ? `.groupBtn[data-group="${intent.slice(6)}"]`
           : focusLost && intent
             ? `.replayBtn[data-job="${intent}"]`
             : null);
@@ -1225,28 +1232,21 @@ async function refreshDead(force = false, opts = {}) {
     state.deadHtml = null;
     refreshDead(true).catch(() => { state.deadFocusIntent = null; });
   });
-  $('replayAllBtn')?.addEventListener('click', async (event) => {
-    const btn = event.currentTarget;
-    const scope = deadWf ? ` for ${selectedWf ? wfLabel(selectedWf) : 'this workflow'}` : '';
-    if (!confirm(`Replay ${replayLabel}${scope}?`)) return;
-    if (document.activeElement === btn) state.deadFocusIntent = 'all';
+  // One drain for Replay all and Replay group: scope is fixed at
+  // click time, the card locks so it cannot claim a different scope
+  // than the one replaying, and bounded batches of 100 run until the
+  // scoped pile is empty. Stop if a batch replays nothing (the rest
+  // are locked by another replay), so this can never spin.
+  const drainDead = async (btn, qs, intent) => {
+    if (document.activeElement === btn) state.deadFocusIntent = intent;
     btn.disabled = true;
     state.replayingAll = true;
-    // Scope is fixed for the drain: lock the filter and row buttons so
-    // the card cannot claim a different scope than the one replaying.
     const sel = el.querySelector('#deadWfFilter');
     if (sel) sel.disabled = true;
     const viewSel = el.querySelector('#deadView');
     if (viewSel) viewSel.disabled = true;
-    el.querySelectorAll('.replayBtn, .moreDeadBtn, .groupBtn, .moreGroupJobsBtn').forEach((b) => { b.disabled = true; });
+    el.querySelectorAll('.replayBtn, .moreDeadBtn, .groupBtn, .groupReplayBtn, .moreGroupJobsBtn, #replayAllBtn').forEach((b) => { b.disabled = true; });
     try {
-      // Drain in bounded batches of 100 until the pile is empty. Stop if
-      // a batch replays nothing (the rest are locked by another replay),
-      // so this can never spin. The filter scope is fixed at click time:
-      // remaining counts only this workflow's pile.
-      const qs = deadWf
-        ? `/jobs/replay?status=dead&workflowId=${encodeURIComponent(deadWf)}`
-        : '/jobs/replay?status=dead';
       for (let i = 0; i < 100; i++) {
         const r = await api(qs, { method: 'POST', body: '{}' });
         if (r.remaining === 0 || r.replayed === 0) break;
@@ -1266,6 +1266,27 @@ async function refreshDead(force = false, opts = {}) {
         state.deadFocusIntent = null;
       });
     }
+  };
+  $('replayAllBtn')?.addEventListener('click', async (event) => {
+    const scope = deadWf ? ` for ${selectedWf ? wfLabel(selectedWf) : 'this workflow'}` : '';
+    if (!confirm(`Replay ${replayLabel}${scope}?`)) return;
+    const qs = deadWf
+      ? `/jobs/replay?status=dead&workflowId=${encodeURIComponent(deadWf)}`
+      : '/jobs/replay?status=dead';
+    await drainDead(event.currentTarget, qs, 'all');
+  });
+  // Replay one group (item 19): the downstream behind this failure
+  // recovered, the rest of the pile did not. The key already names
+  // the workflow, so no workflowId rides along; remaining counts
+  // only this group, so the drain terminates on its own pile.
+  el.querySelectorAll('.groupReplayBtn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (state.replayingAll) return;
+      const n = Number(btn.dataset.count);
+      if (!confirm(`Replay ${n} dead ${n === 1 ? 'job' : 'jobs'} in this group?`)) return;
+      const qs = `/jobs/replay?status=dead&group=${encodeURIComponent(btn.dataset.group)}`;
+      await drainDead(btn, qs, `groupreplay:${btn.dataset.group}`);
+    });
   });
   el.querySelectorAll('.replayBtn').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -1300,9 +1321,11 @@ async function refreshDead(force = false, opts = {}) {
         ? 'more'
         : focusSel === '#replayAllBtn'
           ? 'all'
-          : target.dataset.group
-            ? `group:${target.dataset.group}`
-            : target.dataset.job;
+          : target.classList.contains('groupReplayBtn')
+            ? `groupreplay:${target.dataset.group}`
+            : target.dataset.group
+              ? `group:${target.dataset.group}`
+              : target.dataset.job;
     } else $('deadTitle').focus({ preventScroll: true });
   }
 }
@@ -1615,7 +1638,7 @@ $('metricsSort').addEventListener('change', (e) => {
 // refresh.
 {
   const el = $('deadList');
-  const isBtn = (t) => t.closest?.('.moreDeadBtn, .replayBtn, .groupBtn, .moreGroupJobsBtn, #replayAllBtn, .row[data-run]');
+  const isBtn = (t) => t.closest?.('.moreDeadBtn, .replayBtn, .groupBtn, .groupReplayBtn, .moreGroupJobsBtn, #replayAllBtn, .row[data-run]');
   const release = () => {
     if (!state.deadPressed) return;
     state.deadPressed = false;

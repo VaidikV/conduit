@@ -4,7 +4,12 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pool from '../lib/db.js';
-import { replayDeadJob, replayDeadJobs } from '../lib/queue.js';
+import {
+  JOB_GROUP_JOINS,
+  deadGroupKeySql,
+  replayDeadJob,
+  replayDeadJobs,
+} from '../lib/queue.js';
 import {
   cancelRun,
   rerunRun,
@@ -1040,38 +1045,12 @@ app.post('/runs/:id/rerun', handle(async (req, res) => {
 // flat list makes the operator read that one fact hundreds of times.
 // A group is one workflow plus one last error, with a count, so the
 // pile reads as the handful of distinct failures it actually is.
-// The group key is a SHA-256 of the workflow id and the exact error
-// text, length-prefixed so null, empty, and separator-carrying errors
-// can never collide in the encoding. The key is what the expand
-// filter on GET /jobs takes, because the error itself can be long,
-// null, or full of characters a query string would mangle, and the
-// workflow can be absent (a poison payload belongs to no workflow).
-// Hashing in SQL keeps one definition of group identity for both the
-// grouping query and the expand filter, so they cannot drift.
-function deadGroupKeySql(workflowId: string, lastError: string): string {
-  return `encode(sha256(convert_to(
-    'W' || coalesce(${workflowId}::text, '-') ||
-    '|E' || CASE WHEN ${lastError} IS NULL THEN 'N'
-                 ELSE 'S' || octet_length(${lastError}) || ':' || ${lastError} END,
-    'UTF8')), 'hex')`;
-}
-
-// The last error of a job's run, the same lateral the flat list uses:
-// newest step error, finished_at descending with nulls last, then
-// step_index descending. Migration 019 indexes exactly this order.
-const LAST_ERROR_LATERAL = `
-  LEFT JOIN LATERAL (
-    SELECT se.error FROM step_executions se
-    WHERE se.run_id = r.id
-      AND se.error IS NOT NULL
-    ORDER BY se.finished_at DESC NULLS LAST, se.step_index DESC
-    LIMIT 1
-  ) le ON true`;
-const JOB_RUN_JOIN = `
-  LEFT JOIN workflow_runs r ON r.id = CASE
-          WHEN j.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          THEN (j.payload->>'runId')::uuid
-        END
+// Group identity (the SHA-256 key and the run plus last-error joins)
+// lives in queue.ts, shared with group replay (item 19) so the
+// grouping query, the expand filter, and the replay pick can never
+// drift apart. The workflow name join is display only, so it stays
+// here.
+const JOB_RUN_JOIN = `${JOB_GROUP_JOINS}
   LEFT JOIN workflows w ON w.id = r.workflow_id`;
 
 // Groups of the dead pile, biggest first: the outage that killed the
@@ -1120,7 +1099,6 @@ app.get('/jobs/groups', handle(async (req, res) => {
             max(j.updated_at) AS newest_at, min(j.updated_at) AS oldest_at
      FROM jobs j
      ${JOB_RUN_JOIN}
-     ${LAST_ERROR_LATERAL}
      WHERE j.status = 'dead'
        AND ($1::uuid IS NULL OR r.workflow_id = $1::uuid)
      GROUP BY r.workflow_id, w.name, le.error
@@ -1208,7 +1186,6 @@ const JOB_LIST_SELECT = `
     ORDER BY updated_at DESC, id DESC LIMIT $11
   ) j
   ${JOB_RUN_JOIN}
-  ${LAST_ERROR_LATERAL}
   ORDER BY j.updated_at DESC, j.id DESC`;
 // The expand half of grouping (item 18): ?group=<key> narrows the list
 // to one workflow plus error group, the key GET /jobs/groups issued.
@@ -1225,7 +1202,6 @@ const JOB_GROUP_SELECT = `
          le.error AS last_error, r.workflow_id, r.status AS run_status, w.name AS workflow_name
   FROM jobs j
   ${JOB_RUN_JOIN}
-  ${LAST_ERROR_LATERAL}
   WHERE ($1::text IS NULL OR j.status = $1)
     AND ($2::uuid IS NULL OR lower(j.payload->>'runId') IN (
       SELECT id::text FROM workflow_runs WHERE workflow_id = $2::uuid
@@ -1331,16 +1307,21 @@ app.get('/jobs', handle(async (req, res) => {
 // workflowId (item 7) narrows the pile to one workflow, for when one
 // downstream recovers before another; `remaining` then counts only that
 // workflow's pile. A workflowId that names no workflow is an empty pile,
-// the same answer GET /metrics gives, not an error.
+// the same answer GET /metrics gives, not an error. The optional group
+// key (item 19) narrows further to one workflow plus error group, the
+// key GET /jobs/groups issued, so one recovered downstream replays
+// without burning retry budgets on failures still broken; `remaining`
+// counts only that group, and a key that names no group is an empty
+// pile. Group and workflowId combine like they do on GET /jobs.
 app.post('/jobs/replay', handle(async (req, res) => {
   // Strict on purpose: an ignored parameter here means replaying more
-  // jobs than the operator asked for. Only status, limit, and workflowId
-  // exist, and they live in the query string, not the body.
-  const bodyError = noBodyError(req, ['status', 'limit', 'workflowId']);
+  // jobs than the operator asked for. Only status, limit, workflowId,
+  // and group exist, and they live in the query string, not the body.
+  const bodyError = noBodyError(req, ['status', 'limit', 'workflowId', 'group']);
   if (bodyError) {
     res.status(400).json({
       error: bodyError === 'this endpoint takes no body'
-        ? 'batch replay takes no body; use status, limit, and workflowId query parameters'
+        ? 'batch replay takes no body; use status, limit, workflowId, and group query parameters'
         : bodyError,
     });
     return;
@@ -1355,6 +1336,15 @@ app.post('/jobs/replay', handle(async (req, res) => {
   }
   const workflowId =
     typeof req.query.workflowId === 'string' ? req.query.workflowId : null;
+  if (
+    req.query.group !== undefined &&
+    (typeof req.query.group !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(req.query.group))
+  ) {
+    res.status(400).json({ error: 'group must be a group key from GET /jobs/groups' });
+    return;
+  }
+  const group = typeof req.query.group === 'string' ? req.query.group : null;
   if (req.query.status !== 'dead') {
     res.status(400).json({ error: 'status query parameter must be dead' });
     return;
@@ -1364,13 +1354,14 @@ app.post('/jobs/replay', handle(async (req, res) => {
     res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
     return;
   }
-  const result = await replayDeadJobs(limit, workflowId);
+  const result = await replayDeadJobs(limit, workflowId, group);
   res.json({
     replayed: result.jobIds.length,
     jobIds: result.jobIds,
     remaining: result.remaining,
     limit,
     workflowId,
+    group,
   });
 }));
 
