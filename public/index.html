@@ -137,10 +137,14 @@
   .wf-filter input { flex: 1; min-width: 0; margin-bottom: 0; min-height: 44px; }
   .wf-count { color: var(--muted); font-size: 13px; margin: 0; padding: 2px 8px 6px; }
   .runs-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  /* Metrics carries two selects; on a phone they wrap under the title
+     instead of squeezing it or overflowing the card. */
+  .metrics-head { flex-wrap: wrap; }
+  .metrics-controls { display: flex; flex-wrap: wrap; gap: 8px; }
   /* Full-width door to older runs, under the list it extends. */
   button.moreRunsBtn, button.moreDeadBtn { width: 100%; margin-top: 12px; }
   .runs-head h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-  select.wf-trigger, select.run-status, select.metrics-sort {
+  select.wf-trigger, select.run-status, select.metrics-sort, select.metrics-window {
     font: inherit;
     font-size: 13px;
     flex: none;
@@ -383,12 +387,20 @@
       <div id="deadList"><p class="empty">Loading</p></div>
     </section>
     <section class="card">
-      <div class="runs-head">
+      <div class="runs-head metrics-head">
         <h2>Metrics</h2>
-        <select id="metricsSort" class="metrics-sort" aria-label="Sort metrics">
-          <option value="failures" selected>Failures first</option>
-          <option value="name">Name</option>
-        </select>
+        <div class="metrics-controls">
+          <select id="metricsWindow" class="metrics-window" aria-label="Metrics time window">
+            <option value="24h">Last 24 hours</option>
+            <option value="7d" selected>Last 7 days</option>
+            <option value="30d">Last 30 days</option>
+            <option value="all">All time</option>
+          </select>
+          <select id="metricsSort" class="metrics-sort" aria-label="Sort metrics">
+            <option value="failures" selected>Failures first</option>
+            <option value="name">Name</option>
+          </select>
+        </div>
       </div>
       <div id="metricsList"><p class="empty">Loading</p></div>
     </section>

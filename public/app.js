@@ -67,6 +67,12 @@ const state = {
   // for finding a known workflow. The sort lives in the API query,
   // so the order on screen is the order the server computed.
   metricsSort: 'failures',
+  // Metrics window. The last 7 days is the default: all-time numbers
+  // let a workflow that failed last month and has been clean since
+  // rank as failing forever. All time is one tap away. Like the sort,
+  // the window lives in the API query, so the numbers on screen are
+  // the numbers the server aggregated.
+  metricsWindow: '7d',
   // Run ids with a cancel or re-run request in flight. The 5s tick
   // rebuilds the list and detail, so disabling only the clicked button
   // would hand back a fresh enabled one mid-request, and the list and
@@ -1435,7 +1441,7 @@ async function openMetricsRuns(wfId, status) {
 
 async function refreshMetrics() {
   const seq = ++state.metricsSeq;
-  const metrics = await api(`/metrics?sort=${state.metricsSort}`);
+  const metrics = await api(`/metrics?sort=${state.metricsSort}&window=${state.metricsWindow}`);
   if (seq !== state.metricsSeq) return;
   const el = $('metricsList');
   const fmtMs = (ms) => fmtDuration(ms) || '-';
@@ -1445,12 +1451,14 @@ async function refreshMetrics() {
   // destroys the pressed button before release and the tap is lost.
   // The label is in the key because duplicate-name labels depend on
   // the workflow list, not just the metrics payload.
-  const rowsKey = JSON.stringify(rows.map((w) => [
+  // The window is in the key: with no rows, switching window changes
+  // only the empty text, and an unchanged key would skip that rebuild.
+  const rowsKey = JSON.stringify([state.metricsWindow, ...rows.map((w) => [
     w.workflowId, wfLabel({ id: w.workflowId, name: w.workflowName }),
     w.runs, w.failed, w.cancelled ?? 0,
     Number.isFinite(w.failureRate) ? Math.round(w.failureRate * 100) : 0,
     fmtMs(w.avgDurationMs), fmtMs(w.p95DurationMs),
-  ]));
+  ])]);
   if (rowsKey === state.metricsRowsKey && state.selectedWf === state.metricsSelected) return;
   // A rebuild mid-press destroys the pressed door before release and
   // eats the tap, the same defect the unchanged-skip fixed for quiet
@@ -1470,11 +1478,17 @@ async function refreshMetrics() {
   const focused = document.activeElement;
   const focusKey =
     focused && el.contains(focused) ? focused.dataset.metricsKey : null;
+  // Counts are windowed but the runs list a door opens is not, so the
+  // label names the window the count came from.
+  const windowPhrase = {
+    '24h': ' in the last 24 hours', '7d': ' in the last 7 days',
+    '30d': ' in the last 30 days', all: '',
+  }[state.metricsWindow] ?? '';
   const countBtn = (w, status, text, label, cls = '') =>
     `<button class="metric-link metric-count ${cls}" data-metrics-key="${esc(w.workflowId)}:${status || 'all'}" data-wf="${esc(w.workflowId)}" data-status="${status}" aria-label="${esc(label)}">${esc(text)}</button>`;
   el.innerHTML =
     rows.length === 0
-      ? '<p class="empty">No runs yet.</p>'
+      ? `<p class="empty">${state.metricsWindow === 'all' ? 'No runs yet.' : 'No runs in this window.'}</p>`
       : `<table class="metrics-table">
         <tr><th>Workflow</th><th class="num">Runs</th><th class="num">Failed</th><th class="num"><span class="col-full">Cancelled</span><span class="col-short">Canc.</span></th><th class="num col-avg">Avg</th><th class="num">p95</th></tr>
         ${rows
@@ -1487,9 +1501,9 @@ async function refreshMetrics() {
             const rate = Number.isFinite(w.failureRate) ? Math.round(w.failureRate * 100) : 0;
             return `<tr data-wf="${esc(w.workflowId)}"${state.selectedWf === w.workflowId ? ' class="selected"' : ''}>
               <td><button class="metric-link metric-name" data-metrics-key="${esc(w.workflowId)}:name" data-wf="${esc(w.workflowId)}" data-status="" aria-label="${esc(`Show runs for ${label}`)}">${esc(label)}</button></td>
-              <td class="num">${countBtn(w, '', w.runs, `Show all ${w.runs} runs for ${label}`)}</td>
-              <td class="num col-failed">${w.failed > 0 ? countBtn(w, 'failed', `${w.failed} (${rate}%)`, `Show ${w.failed} failed runs for ${label}`, 'metric-failed') : `${esc(w.failed)} (${rate}%)`}</td>
-              <td class="num">${cancelled > 0 ? countBtn(w, 'cancelled', cancelled, `Show ${cancelled} cancelled runs for ${label}`) : esc(cancelled)}</td>
+              <td class="num">${countBtn(w, '', w.runs, `Show all runs for ${label}, ${w.runs}${windowPhrase}`)}</td>
+              <td class="num col-failed">${w.failed > 0 ? countBtn(w, 'failed', `${w.failed} (${rate}%)`, `Show failed runs for ${label}, ${w.failed}${windowPhrase}`, 'metric-failed') : `${esc(w.failed)} (${rate}%)`}</td>
+              <td class="num">${cancelled > 0 ? countBtn(w, 'cancelled', cancelled, `Show cancelled runs for ${label}, ${cancelled}${windowPhrase}`) : esc(cancelled)}</td>
               <td class="num col-avg">${fmtMs(w.avgDurationMs)}</td>
               <td class="num">${fmtMs(w.p95DurationMs)}</td>
             </tr>`;
@@ -1581,6 +1595,10 @@ $('runStatus').addEventListener('change', (e) => {
 });
 $('metricsSort').addEventListener('change', (e) => {
   state.metricsSort = e.target.value;
+  refreshMetrics().catch(() => {});
+});
+$('metricsWindow').addEventListener('change', (e) => {
+  state.metricsWindow = e.target.value;
   refreshMetrics().catch(() => {});
 });
 // Track a press on a metrics door so refreshMetrics can defer a

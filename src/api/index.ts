@@ -596,11 +596,14 @@ app.delete('/workflows/:id/secrets/:name', handle(async (req, res) => {
 // failure rates, aggregated from the run_events table. A workflow with no
 // runs appears with zeros. Optional ?workflowId= narrows to one workflow.
 // ?sort=name (the default) orders by name then id; ?sort=failures puts the
-// workflows that are failing first (phase 4, item 17).
+// workflows that are failing first (phase 4, item 17). ?window=24h|7d|30d
+// aggregates only events inside that trailing window, so old failures stop
+// ranking forever; the default window=all is the old all-time numbers
+// (phase 4, item 20).
 app.get('/metrics', handle(async (req, res) => {
   // Strict like GET /jobs: a typo'd workflowId silently ignored would
   // report every workflow when the operator asked for one.
-  const unknown = unknownQueryParam(req, ['workflowId', 'sort']);
+  const unknown = unknownQueryParam(req, ['workflowId', 'sort', 'window']);
   if (unknown !== null) {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
@@ -621,10 +624,29 @@ app.get('/metrics', handle(async (req, res) => {
     res.status(400).json({ error: 'sort must be name or failures' });
     return;
   }
+  const windowParam = req.query.window ?? 'all';
+  if (
+    windowParam !== '24h' &&
+    windowParam !== '7d' &&
+    windowParam !== '30d' &&
+    windowParam !== 'all'
+  ) {
+    res.status(400).json({ error: 'window must be 24h, 7d, 30d, or all' });
+    return;
+  }
   const workflowId =
     typeof req.query.workflowId === 'string' ? req.query.workflowId : null;
-  const where = workflowId ? 'WHERE w.id = $1' : '';
-  const params = workflowId ? [workflowId] : [];
+  // The window bounds come from the database clock, the same clock that
+  // stamps run_events.created_at: [now - window, now], so a future-dated
+  // event is not in the last 7 days. All three reads run in one
+  // REPEATABLE READ transaction, one snapshot: under READ COMMITTED each
+  // statement sees newly committed events, and the totals average could
+  // describe events the totals count never saw.
+  const intervals: Record<string, string> = {
+    '24h': '24 hours',
+    '7d': '7 days',
+    '30d': '30 days',
+  };
   // Failures first: most failed runs on top, then the higher failure
   // rate, so a workflow failing every run outranks one failing the
   // same count out of hundreds. The rate is an exact numeric fraction,
@@ -639,7 +661,23 @@ app.get('/metrics', handle(async (req, res) => {
            DESC NULLS LAST,
          w.name, w.id`
       : 'w.name, w.id';
-  const { rows } = await pool.query(
+  const client = await pool.connect();
+  let cutoff: Date | null = null;
+  let rows;
+  let drows;
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    let until: Date | null = null;
+    if (windowParam !== 'all') {
+      const { rows: crows } = await client.query(
+        `SELECT now() AS until, now() - $1::interval AS cutoff`,
+        [intervals[windowParam as string]],
+      );
+      until = crows[0].until;
+      cutoff = crows[0].cutoff;
+    }
+    const params = [workflowId, cutoff, until];
+    ({ rows } = await client.query(
     `SELECT w.id AS workflow_id, w.name AS workflow_name,
        COUNT(*) FILTER (WHERE e.event_type = 'run_succeeded') AS runs_succeeded,
        COUNT(*) FILTER (WHERE e.event_type = 'run_failed') AS runs_failed,
@@ -652,21 +690,30 @@ app.get('/metrics', handle(async (req, res) => {
        ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY e.duration_ms) FILTER (WHERE e.event_type IN ('run_succeeded', 'run_failed', 'run_cancelled')))::int AS p95_duration_ms
      FROM workflows w
      LEFT JOIN run_events e ON e.workflow_id = w.id
-     ${where}
+       AND ($2::timestamptz IS NULL OR e.created_at >= $2)
+       AND ($3::timestamptz IS NULL OR e.created_at <= $3)
+     WHERE ($1::uuid IS NULL OR w.id = $1)
      GROUP BY w.id, w.name
      ORDER BY ${orderBy}`,
-    params,
-  );
-  const dwhere = workflowId
-    ? `WHERE workflow_id = $1 AND event_type IN ('run_succeeded', 'run_failed', 'run_cancelled')`
-    : `WHERE event_type IN ('run_succeeded', 'run_failed', 'run_cancelled')`;
-  const { rows: drows } = await pool.query(
-    `SELECT ROUND(AVG(duration_ms))::int AS avg_ms,
-       ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms))::int AS p95_ms
-     FROM run_events
-     ${dwhere}`,
-    params,
-  );
+      params,
+    ));
+    ({ rows: drows } = await client.query(
+      `SELECT ROUND(AVG(duration_ms))::int AS avg_ms,
+         ROUND(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms))::int AS p95_ms
+       FROM run_events
+       WHERE ($1::uuid IS NULL OR workflow_id = $1)
+         AND ($2::timestamptz IS NULL OR created_at >= $2)
+         AND ($3::timestamptz IS NULL OR created_at <= $3)
+         AND event_type IN ('run_succeeded', 'run_failed', 'run_cancelled')`,
+      params,
+    ));
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
   const workflows = rows.map((r) => {
     const succeeded = Number(r.runs_succeeded);
     const failed = Number(r.runs_failed);
@@ -702,6 +749,8 @@ app.get('/metrics', handle(async (req, res) => {
   );
   res.json({
     generatedAt: new Date().toISOString(),
+    window: windowParam,
+    windowStart: cutoff === null ? null : cutoff.toISOString(),
     workflows,
     totals: {
       ...totals,
