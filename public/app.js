@@ -5,6 +5,61 @@ const esc = (s) =>
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[c]));
 
+// The metrics view (sort plus window) is a presentation preference,
+// so it persists in localStorage across reloads: an operator who
+// chose All time and Name should not re-choose them after every
+// refresh. Only these two controls persist. The search, trigger,
+// run-status, and dead-letter filters hide things and carry clearing
+// rules when landing on a workflow, so silently restoring them could
+// hide the very row the operator came for. Stored values are
+// validated field by field against the same allowlists the API
+// enforces, so a corrupt or hand-edited value falls back to the
+// default for that field instead of sending a query the API 400s.
+// Storage itself can throw (private mode, quota, denied access):
+// reads fall back to defaults and writes are best effort, so the
+// card always loads and the session view always switches.
+const METRICS_VIEW_KEY = 'conduit.metricsView';
+const METRICS_SORTS = ['failures', 'name'];
+const METRICS_WINDOWS = ['24h', '7d', '30d', 'all'];
+function parseMetricsView(raw) {
+  const view = { sort: 'failures', window: '7d' };
+  try {
+    const saved = JSON.parse(raw);
+    if (saved && typeof saved === 'object') {
+      if (METRICS_SORTS.includes(saved.sort)) view.sort = saved.sort;
+      if (METRICS_WINDOWS.includes(saved.window)) view.window = saved.window;
+    }
+  } catch { /* corrupt value: defaults */ }
+  return view;
+}
+// Null when storage itself is unreadable, so callers that already
+// hold a session view keep it instead of resetting to defaults they
+// cannot prove are saved. A missing key is defaults, not null.
+function readMetricsView() {
+  try {
+    return parseMetricsView(localStorage.getItem(METRICS_VIEW_KEY));
+  } catch {
+    return null;
+  }
+}
+function loadMetricsView() {
+  return readMetricsView() ?? { sort: 'failures', window: '7d' };
+}
+let metricsViewUnsaved = false;
+function saveMetricsView() {
+  try {
+    localStorage.setItem(METRICS_VIEW_KEY, JSON.stringify({
+      sort: state.metricsSort, window: state.metricsWindow,
+    }));
+    metricsViewUnsaved = false;
+  } catch {
+    // Best effort: the session view still switched. The flag stops
+    // the pageshow re-read from reverting it to the older saved view.
+    metricsViewUnsaved = true;
+  }
+}
+const savedMetricsView = loadMetricsView();
+
 const state = {
   workflows: [], selectedWf: null, runs: [], selectedRun: null,
   replayingAll: false, deadWf: '',
@@ -66,13 +121,13 @@ const state = {
   // top instead of wherever their name falls. Name is one tap away
   // for finding a known workflow. The sort lives in the API query,
   // so the order on screen is the order the server computed.
-  metricsSort: 'failures',
+  metricsSort: savedMetricsView.sort,
   // Metrics window. The last 7 days is the default: all-time numbers
   // let a workflow that failed last month and has been clean since
   // rank as failing forever. All time is one tap away. Like the sort,
   // the window lives in the API query, so the numbers on screen are
   // the numbers the server aggregated.
-  metricsWindow: '7d',
+  metricsWindow: savedMetricsView.window,
   // Run ids with a cancel or re-run request in flight. The 5s tick
   // rebuilds the list and detail, so disabling only the clicked button
   // would hand back a fresh enabled one mid-request, and the list and
@@ -82,6 +137,11 @@ const state = {
   cancelling: new Set(), rerunning: new Set(),
   detailKey: null,
 };
+
+// Show the restored view in the selects before the first tick, so
+// the labels never claim a view the numbers are not using.
+$('metricsSort').value = state.metricsSort;
+$('metricsWindow').value = state.metricsWindow;
 
 const EXAMPLE_DEF = {
   version: 1,
@@ -1593,13 +1653,95 @@ $('runStatus').addEventListener('change', (e) => {
   resetRunDepth();
   refreshRuns().catch(() => {});
 });
-$('metricsSort').addEventListener('change', (e) => {
-  state.metricsSort = e.target.value;
+// A view change from another tab, held while either select has
+// focus here: rewriting a select under the operator's fingers (or
+// under an open native dropdown) would fight the choice they are
+// making. It applies when focus leaves both selects. A local change
+// clears the held view: the operator in this tab just decided, and
+// their save is the newest write.
+let metricsViewPending = null;
+function applyMetricsView(view) {
+  // The applied view is the saved one, so any earlier failed save is
+  // superseded: the session no longer holds an unsaved choice.
+  metricsViewUnsaved = false;
+  const same = view.sort === state.metricsSort && view.window === state.metricsWindow;
+  state.metricsSort = view.sort;
+  state.metricsWindow = view.window;
+  // Labels sync even when the view is unchanged: form restoration
+  // can diverge them without touching state, and a same-view write
+  // from another tab is a chance to heal, not to early-return.
+  $('metricsSort').value = view.sort;
+  $('metricsWindow').value = view.window;
+  if (!same) refreshMetrics().catch(() => {});
+}
+function metricsSelectChange(field, allowed, e) {
+  // The options are fixed, but a tampered DOM value must not reach
+  // state, storage, or the API query: revert to the current view.
+  if (!allowed.includes(e.target.value)) {
+    e.target.value = field === 'sort' ? state.metricsSort : state.metricsWindow;
+    return;
+  }
+  metricsViewPending = null;
+  if (field === 'sort') state.metricsSort = e.target.value;
+  else state.metricsWindow = e.target.value;
+  saveMetricsView();
   refreshMetrics().catch(() => {});
+}
+$('metricsSort').addEventListener('change', (e) => metricsSelectChange('sort', METRICS_SORTS, e));
+$('metricsWindow').addEventListener('change', (e) => metricsSelectChange('window', METRICS_WINDOWS, e));
+// Another tab changed (or cleared) the saved view: follow it live
+// instead of showing a stale view until reload, then jumping. The
+// event carries the new value, so no storage read is needed: a tab
+// whose storage reads throw still follows, and a clear or removal
+// (null value) reads as defaults.
+window.addEventListener('storage', (e) => {
+  if (e.key !== null && e.key !== METRICS_VIEW_KEY) return;
+  // A newer saved view exists, held or applied: it supersedes any
+  // session choice whose save failed here.
+  metricsViewUnsaved = false;
+  const view = parseMetricsView(e.newValue);
+  const focused = document.activeElement;
+  if (focused === $('metricsSort') || focused === $('metricsWindow')) {
+    metricsViewPending = view;
+    return;
+  }
+  applyMetricsView(view);
 });
-$('metricsWindow').addEventListener('change', (e) => {
-  state.metricsWindow = e.target.value;
-  refreshMetrics().catch(() => {});
+for (const id of ['metricsSort', 'metricsWindow']) {
+  $(id).addEventListener('focusout', (e) => {
+    if (e.relatedTarget === $('metricsSort') || e.relatedTarget === $('metricsWindow')) return;
+    if (!metricsViewPending) return;
+    const view = metricsViewPending;
+    metricsViewPending = null;
+    applyMetricsView(view);
+  });
+}
+// Back navigation and session restore run the browser's form
+// restoration after this script sets the static controls, resetting
+// selects to their first option while state and the numbers keep
+// the real view: the labels lie and no tick rebuilds a static
+// select to heal them. pageshow fires after restoration on every
+// landing (fresh load, back, bfcache), so resync every static
+// control from state there. The metrics view also re-reads storage:
+// a bfcache page frozen while another tab changed the view lands on
+// the saved view, not the frozen one. Unreadable storage keeps the
+// session view and only the labels resync.
+window.addEventListener('pageshow', () => {
+  $('wfSearch').value = state.wfSearch;
+  $('wfTrigger').value = state.wfTrigger;
+  $('runStatus').value = state.runStatus;
+  const pending = metricsViewPending;
+  metricsViewPending = null;
+  const view = metricsViewUnsaved ? null : readMetricsView();
+  // A successful re-read is at least as new as a held view, so the
+  // held one is discarded. When the re-read cannot run (unreadable
+  // storage, or an unsaved session choice), a held view is the
+  // newest known saved view: apply it instead of stranding this tab
+  // on a view storage no longer holds, with no later event to heal.
+  if (view) applyMetricsView(view);
+  else if (pending) applyMetricsView(pending);
+  $('metricsSort').value = state.metricsSort;
+  $('metricsWindow').value = state.metricsWindow;
 });
 // Track a press on a metrics door so refreshMetrics can defer a
 // rebuild until release. Release re-runs the refresh; the fetch
