@@ -934,9 +934,13 @@ async function refreshRunDetail() {
 
 // Workflow names are not unique. When two share a name, the label gains
 // a short id so the filter, the rows, and the confirm can never point at
-// the wrong pile while reading identically.
+// the wrong pile while reading identically. Names that differ only in
+// whitespace render as the same words, so they count as sharing a name.
 function wfLabel(w) {
-  const dup = state.workflows.some((o) => o.id !== w.id && o.name === w.name);
+  const norm = (s) => String(s ?? '').trim().replace(/\s+/g, ' ');
+  const dup = state.workflows.some(
+    (o) => o.id !== w.id && norm(o.name) === norm(w.name),
+  );
   return dup ? `${w.name} (${w.id.slice(0, 8)})` : w.name;
 }
 
@@ -1506,6 +1510,24 @@ async function refreshMetrics() {
   const el = $('metricsList');
   const fmtMs = (ms) => fmtDuration(ms) || '-';
   const rows = metrics.workflows.filter((w) => w.runs > 0);
+  // A workflow literally named like another workflow's suffixed
+  // label ("sync (a1b2c3d4)") would read identically to that twin in
+  // title and aria text, so it gains its own suffix here too.
+  const suffixedLabels = new Set(
+    state.workflows
+      .map((o) => wfLabel(o))
+      .filter((label, i) => label !== state.workflows[i].name),
+  );
+  const metricsLabel = (w) => {
+    const base = wfLabel({ id: w.workflowId, name: w.workflowName });
+    const dup = base !== w.workflowName || suffixedLabels.has(w.workflowName);
+    return {
+      dup,
+      label: dup && base === w.workflowName
+        ? `${base} (${w.workflowId.slice(0, 8)})`
+        : base,
+    };
+  };
   // Skip an unchanged rebuild, the detailKey pattern from the run
   // detail: the tick rebuilding under a finger or a held Space key
   // destroys the pressed button before release and the tap is lost.
@@ -1514,7 +1536,7 @@ async function refreshMetrics() {
   // The window is in the key: with no rows, switching window changes
   // only the empty text, and an unchanged key would skip that rebuild.
   const rowsKey = JSON.stringify([state.metricsWindow, ...rows.map((w) => [
-    w.workflowId, wfLabel({ id: w.workflowId, name: w.workflowName }),
+    w.workflowId, metricsLabel(w).label,
     w.runs, w.failed, w.cancelled ?? 0,
     Number.isFinite(w.failureRate) ? Math.round(w.failureRate * 100) : 0,
     fmtMs(w.avgDurationMs), fmtMs(w.p95DurationMs),
@@ -1544,8 +1566,8 @@ async function refreshMetrics() {
     '24h': ' in the last 24 hours', '7d': ' in the last 7 days',
     '30d': ' in the last 30 days', all: '',
   }[state.metricsWindow] ?? '';
-  const countBtn = (w, status, text, label, cls = '') =>
-    `<button class="metric-link metric-count ${cls}" data-metrics-key="${esc(w.workflowId)}:${status || 'all'}" data-wf="${esc(w.workflowId)}" data-status="${status}" aria-label="${esc(label)}">${esc(text)}</button>`;
+  const countBtn = (w, status, text, label, cls = '', raw = false) =>
+    `<button class="metric-link metric-count ${cls}" data-metrics-key="${esc(w.workflowId)}:${status || 'all'}" data-wf="${esc(w.workflowId)}" data-status="${status}" aria-label="${esc(label)}">${raw ? text : esc(text)}</button>`;
   el.innerHTML =
     rows.length === 0
       ? `<p class="empty">${state.metricsWindow === 'all' ? 'No runs yet.' : 'No runs in this window.'}</p>`
@@ -1556,13 +1578,13 @@ async function refreshMetrics() {
             // Names are not unique: the same short-id label the
             // dead-letter filter uses, so two same-named rows never
             // read identically while opening different workflows.
-            const label = wfLabel({ id: w.workflowId, name: w.workflowName });
+            const { label, dup } = metricsLabel(w);
             const cancelled = w.cancelled ?? 0;
             const rate = Number.isFinite(w.failureRate) ? Math.round(w.failureRate * 100) : 0;
             return `<tr data-wf="${esc(w.workflowId)}"${state.selectedWf === w.workflowId ? ' class="selected"' : ''}>
-              <td><button class="metric-link metric-name" data-metrics-key="${esc(w.workflowId)}:name" data-wf="${esc(w.workflowId)}" data-status="" aria-label="${esc(`Show runs for ${label}`)}">${esc(label)}</button></td>
+              <td><button class="metric-link metric-name${dup ? ' metric-name-dup' : ''}" data-metrics-key="${esc(w.workflowId)}:name" data-wf="${esc(w.workflowId)}" data-status="" title="${esc(label)}" aria-label="${esc(`Show runs for ${label}`)}"><span class="metric-name-text">${esc(w.workflowName)}</span>${dup ? `<span class="metric-name-id">(${esc(w.workflowId.slice(0, 8))})</span>` : ''}</button></td>
               <td class="num">${countBtn(w, '', w.runs, `Show all runs for ${label}, ${w.runs}${windowPhrase}`)}</td>
-              <td class="num col-failed">${w.failed > 0 ? countBtn(w, 'failed', `${w.failed} (${rate}%)`, `Show failed runs for ${label}, ${w.failed}${windowPhrase}`, 'metric-failed') : `${esc(w.failed)} (${rate}%)`}</td>
+              <td class="num col-failed">${w.failed > 0 ? countBtn(w, 'failed', `${w.failed} <span class="col-rate">(${rate}%)</span>`, `Show failed runs for ${label}, ${w.failed}${windowPhrase}`, 'metric-failed', true) : `${esc(w.failed)} <span class="col-rate">(${rate}%)</span>`}</td>
               <td class="num">${cancelled > 0 ? countBtn(w, 'cancelled', cancelled, `Show cancelled runs for ${label}, ${cancelled}${windowPhrase}`) : esc(cancelled)}</td>
               <td class="num col-avg">${fmtMs(w.avgDurationMs)}</td>
               <td class="num">${fmtMs(w.p95DurationMs)}</td>
