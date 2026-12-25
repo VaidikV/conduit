@@ -144,6 +144,26 @@
   /* Full-width door to older runs, under the list it extends. */
   button.moreRunsBtn, button.moreDeadBtn { width: 100%; margin-top: 12px; }
   .runs-head h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  /* The Runs title caps at two lines with an ellipsis, the Metrics
+     name rule from ADR-030: a very long workflow name used to stack
+     into a tall heading and push every run down the phone. Two lines
+     match the 44px status select beside it, so the header height
+     never grows with the name. The full name stays on the title and
+     aria label. Same-named workflows keep their short id on its own
+     muted line, where truncation cannot cut it. Their name still
+     caps at two lines: the header has no fixed row height to protect
+     like Metrics does, and one line at 320px would show almost none
+     of the name beside the status select. */
+  #runsTitle { flex: 1; min-width: 0; }
+  .runs-title-text {
+    display: -webkit-box; -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2; overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+  .runs-title-id {
+    display: block; color: var(--muted); font-weight: 400; font-size: 12px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   select.wf-trigger, select.run-status, select.metrics-sort, select.metrics-window {
     font: inherit;
     font-size: 13px;

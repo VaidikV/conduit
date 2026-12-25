@@ -297,7 +297,7 @@ async function refreshWorkflows() {
   // A rename (API-only today) must reach the Runs title too, or it
   // keeps the name the workflow had when it was selected.
   const selected = all.find((w) => w.id === state.selectedWf);
-  if (selected) $('runsTitle').textContent = `Runs: ${wfLabel(selected)}`;
+  if (selected) setRunsTitle(selected);
   const wfs = shown ?? all;
   const el = $('workflowList');
   if (all.length === 0) {
@@ -324,7 +324,7 @@ async function refreshWorkflows() {
             : 'manual';
       return `<div class="row ${state.selectedWf === w.id ? 'selected' : ''}" data-wf="${esc(w.id)}">
         <div class="grow">
-          <div class="name">${esc(w.name)}</div>
+          <div class="name" title="${esc(w.name)}">${esc(w.name)}</div>
           <div class="sub">${label}${w.next_run_at ? ' <span class="keep">next ' + fmtTime(w.next_run_at, typeof trigger?.timezone === 'string' ? trigger.timezone : undefined) + '</span>' : ''}</div>
         </div>
         <button class="runBtn" data-wf="${esc(w.id)}">Run</button>
@@ -370,7 +370,7 @@ async function selectWorkflow(wfId) {
   const wf = state.workflows.find((w) => w.id === wfId);
   // wfLabel, not the bare name: two same-named workflows must not land
   // on identical Runs titles.
-  $('runsTitle').textContent = wf ? `Runs: ${wfLabel(wf)}` : 'Runs';
+  setRunsTitle(wf ?? null);
   // Move the Metrics highlight now, not at the next tick: selection
   // from the list, dead letters, or create would otherwise leave
   // Metrics pointing at the previous workflow for up to 5s.
@@ -936,12 +936,115 @@ async function refreshRunDetail() {
 // a short id so the filter, the rows, and the confirm can never point at
 // the wrong pile while reading identically. Names that differ only in
 // whitespace render as the same words, so they count as sharing a name.
+// A workflow literally named like another workflow's suffixed label
+// ("sync (a1b2c3d4)") gains its own suffix too, on every surface, so no
+// two labels ever read identically. Labels are computed once per
+// workflow list and cached on its identity: the tick rebuilds rows for
+// every workflow, and a per-row scan of the whole list is quadratic.
+let wfLabelCache = null;
+function wfLabelData() {
+  if (wfLabelCache && wfLabelCache.src === state.workflows
+      && wfLabelCache.len === state.workflows.length) return wfLabelCache;
+  // Comparison only, never display: NFC folds composed and decomposed
+  // accents that render identically, and invisible characters are
+  // stripped by class, not by enumeration: every Unicode format
+  // character (Cf: zero-width, direction marks, bidi controls, tag
+  // characters, invisible operators) and every default-ignorable
+  // code point (variation selectors, Mongolian free variation
+  // selectors, unassigned ignorable ranges, invisible marks), plus
+  // DEL and the C1 controls, which render as nothing. ZWNJ and ZWJ
+  // are exempt: they visibly shape scripts and emoji. Invisible
+  // twins count as sharing a name. A false suffix is harmless; a
+  // false bare label reading identically to another workflow is
+  // the defect.
+  const norm = (s) => String(s ?? '').normalize('NFC')
+    .replace(/(?![\u200c\u200d])[\p{Cf}\p{Default_Ignorable_Code_Point}\u007f-\u009f]/gu, '')
+    .trim().replace(/\s+/g, ' ');
+  const byNorm = new Map();
+  for (const w of state.workflows) {
+    const key = norm(w.name);
+    if (!byNorm.has(key)) byNorm.set(key, []);
+    byNorm.get(key).push(w);
+  }
+  // Fixed point, not one level: a workflow named like a mimic's
+  // suffixed label needs a suffix too, and so on down the chain,
+  // until no bare name equals a suffixed label. Breadth-first over
+  // the norm index, each workflow queued once, so a deep chain
+  // costs linear time on the 5s tick instead of rescanning the
+  // whole list per level.
+  const needs = new Set();
+  const queue = [];
+  for (const group of byNorm.values()) {
+    if (group.length > 1) for (const w of group) { needs.add(w); queue.push(w); }
+  }
+  const suffixed = new Set();
+  for (let i = 0; i < queue.length; i++) {
+    const w = queue[i];
+    const labelNorm = norm(`${w.name} (${w.id.slice(0, 8)})`);
+    if (suffixed.has(labelNorm)) continue;
+    suffixed.add(labelNorm);
+    for (const o of byNorm.get(labelNorm) ?? []) {
+      if (!needs.has(o)) { needs.add(o); queue.push(o); }
+    }
+  }
+  const labels = new Map();
+  for (const w of state.workflows) {
+    labels.set(w.id, {
+      name: w.name,
+      label: needs.has(w) ? `${w.name} (${w.id.slice(0, 8)})` : w.name,
+    });
+  }
+  const labelNorms = new Set([...labels.values()].map((e) => norm(e.label)));
+  wfLabelCache = {
+    src: state.workflows, len: state.workflows.length,
+    norm, suffixed, labels, labelNorms,
+  };
+  return wfLabelCache;
+}
 function wfLabel(w) {
-  const norm = (s) => String(s ?? '').trim().replace(/\s+/g, ' ');
-  const dup = state.workflows.some(
+  const { norm, suffixed, labels, labelNorms } = wfLabelData();
+  const hit = labels.get(w.id);
+  if (hit && hit.name === w.name) return hit.label;
+  // A workflow outside the loaded list (a dead job whose workflow is
+  // gone, a stale row): judge it against the list directly. The
+  // loop covers a suffixed label that itself lands on a listed
+  // workflow's label, appending again until it reads distinctly.
+  const twin = state.workflows.some(
     (o) => o.id !== w.id && norm(o.name) === norm(w.name),
   );
-  return dup ? `${w.name} (${w.id.slice(0, 8)})` : w.name;
+  let label = (twin || suffixed.has(norm(w.name)))
+    ? `${w.name} (${String(w.id).slice(0, 8)})`
+    : w.name;
+  while (labelNorms.has(norm(label))
+      && ![...labels].some(([id, e]) => id === w.id && e.label === label)) {
+    label = `${label} (${String(w.id).slice(0, 8)})`;
+  }
+  return label;
+}
+
+// The Runs heading: capped at two lines by CSS, full label on the
+// title and aria label, short id on its own line for same-named
+// workflows. Rebuilt only when the label actually changes, so the
+// 5s tick never churns the heading under a screen reader or a
+// text selection, and focus on the heading survives a rename.
+function setRunsTitle(wf) {
+  const h = $('runsTitle');
+  const label = wf ? wfLabel(wf) : null;
+  const key = wf ? `${wf.id}\n${wf.name}\n${label}` : '';
+  if (h.dataset.key === key) return;
+  h.dataset.key = key;
+  if (!wf) {
+    h.textContent = 'Runs';
+    h.removeAttribute('title');
+    h.removeAttribute('aria-label');
+    return;
+  }
+  const dup = label !== wf.name;
+  h.title = `Runs: ${label}`;
+  h.setAttribute('aria-label', `Runs: ${label}`);
+  h.innerHTML =
+    `<span class="runs-title-text${dup ? ' runs-title-dup' : ''}">Runs: ${esc(wf.name)}</span>` +
+    (dup ? ` <span class="runs-title-id">${esc(label.slice(wf.name.length).trim())}</span>` : '');
 }
 
 function wireDeadFilter(el) {
@@ -1177,7 +1280,7 @@ async function refreshDead(force = false, opts = {}) {
       : 'No workflow';
     return `<div class="row dead-group">
         <div class="dead-group-head">
-          <div class="name"><span class="dead-group-name">${esc(name)}</span><span class="pill dead">${esc(g.count)}</span></div>
+          <div class="name"><span class="dead-group-name" title="${esc(name)}">${esc(name)}</span><span class="pill dead">${esc(g.count)}</span></div>
           <div class="dead-group-actions">
             ${g.replayable_count > 0 ? `<button class="ghost groupReplayBtn" data-group="${esc(g.key)}" data-count="${esc(g.replayable_count)}">Replay (${esc(g.replayable_count)})</button>` : ''}
             <button class="ghost groupBtn" data-group="${esc(g.key)}" aria-expanded="${expanded}">${expanded ? 'Hide jobs' : 'Show jobs'}</button>
@@ -1510,23 +1613,11 @@ async function refreshMetrics() {
   const el = $('metricsList');
   const fmtMs = (ms) => fmtDuration(ms) || '-';
   const rows = metrics.workflows.filter((w) => w.runs > 0);
-  // A workflow literally named like another workflow's suffixed
-  // label ("sync (a1b2c3d4)") would read identically to that twin in
-  // title and aria text, so it gains its own suffix here too.
-  const suffixedLabels = new Set(
-    state.workflows
-      .map((o) => wfLabel(o))
-      .filter((label, i) => label !== state.workflows[i].name),
-  );
+  // wfLabel carries the duplicate and label-mimic suffix rules, so
+  // no two rows read identically in text, title, or aria.
   const metricsLabel = (w) => {
-    const base = wfLabel({ id: w.workflowId, name: w.workflowName });
-    const dup = base !== w.workflowName || suffixedLabels.has(w.workflowName);
-    return {
-      dup,
-      label: dup && base === w.workflowName
-        ? `${base} (${w.workflowId.slice(0, 8)})`
-        : base,
-    };
+    const label = wfLabel({ id: w.workflowId, name: w.workflowName });
+    return { dup: label !== w.workflowName, label };
   };
   // Skip an unchanged rebuild, the detailKey pattern from the run
   // detail: the tick rebuilding under a finger or a held Space key
@@ -1582,7 +1673,7 @@ async function refreshMetrics() {
             const cancelled = w.cancelled ?? 0;
             const rate = Number.isFinite(w.failureRate) ? Math.round(w.failureRate * 100) : 0;
             return `<tr data-wf="${esc(w.workflowId)}"${state.selectedWf === w.workflowId ? ' class="selected"' : ''}>
-              <td><button class="metric-link metric-name${dup ? ' metric-name-dup' : ''}" data-metrics-key="${esc(w.workflowId)}:name" data-wf="${esc(w.workflowId)}" data-status="" title="${esc(label)}" aria-label="${esc(`Show runs for ${label}`)}"><span class="metric-name-text">${esc(w.workflowName)}</span>${dup ? `<span class="metric-name-id">(${esc(w.workflowId.slice(0, 8))})</span>` : ''}</button></td>
+              <td><button class="metric-link metric-name${dup ? ' metric-name-dup' : ''}" data-metrics-key="${esc(w.workflowId)}:name" data-wf="${esc(w.workflowId)}" data-status="" title="${esc(label)}" aria-label="${esc(`Show runs for ${label}`)}"><span class="metric-name-text">${esc(w.workflowName)}</span>${dup ? `<span class="metric-name-id">${esc(label.slice(w.workflowName.length).trim())}</span>` : ''}</button></td>
               <td class="num">${countBtn(w, '', w.runs, `Show all runs for ${label}, ${w.runs}${windowPhrase}`)}</td>
               <td class="num col-failed">${w.failed > 0 ? countBtn(w, 'failed', `${w.failed} <span class="col-rate">(${rate}%)</span>`, `Show failed runs for ${label}, ${w.failed}${windowPhrase}`, 'metric-failed', true) : `${esc(w.failed)} <span class="col-rate">(${rate}%)</span>`}</td>
               <td class="num">${cancelled > 0 ? countBtn(w, 'cancelled', cancelled, `Show cancelled runs for ${label}, ${cancelled}${windowPhrase}`) : esc(cancelled)}</td>
