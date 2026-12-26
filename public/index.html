@@ -179,6 +179,9 @@
      without truncating the filter label, so the header wraps and
      the filter takes its own full-width line. */
   .row.dead-head { flex-wrap: wrap; }
+  /* Scope note under the dead-letter header: plain muted text aligned
+     with the card content, no row border or negative margin. */
+  .dead-note { color: var(--muted); font-size: 13px; padding: 2px 0 12px; }
   .row.dead-head .dead-filter { flex: 1 1 160px; }
   /* Two header lines by design: count and Replay all, then the view
      and workflow selects. One line cannot hold all four in the narrow

@@ -1179,7 +1179,8 @@ async function refreshDead(force = false, opts = {}) {
     if (view === 'grouped') {
       const params = new URLSearchParams({ limit: String(depth) });
       if (deadWf) params.set('workflowId', deadWf);
-      ({ data: groups, truncated } = await apiPage(`/jobs/groups?${params}`));
+      ({ data: groups, truncated, totalCount, replayableCount } =
+        await apiPage(`/jobs/groups?${params}`));
       // The expanded group refreshes with the tick. A group that left
       // the pile, or fell past the shown depth, collapses instead of
       // stranding an expansion with no row to close it from.
@@ -1236,18 +1237,53 @@ async function refreshDead(force = false, opts = {}) {
   if (!force && deadControlFocused()) return;
   const grouped = view === 'grouped';
   state.deadHasMore = grouped ? truncated : nextCursor !== null;
-  // Grouped, the count is the sum over shown groups: exact when every
-  // group fits, a floor with a plus when smaller groups are cut off.
-  // Flat, the exact pile size rides the X-Total-Count header. Replay
-  // all promises only replayable jobs: dead jobs of cancelled runs
-  // stay dead forever, so they count in the pile, never in the label.
-  const total = grouped
+  // The exact pile size and replayable size ride the X-Total-Count and
+  // X-Replayable-Count headers in both views (item 24): grouped rows
+  // are truncated at the group limit, and summing only the shown
+  // groups made the count and the Replay all label a floor with a
+  // plus, which does not say whether the number is the scope or only
+  // the shown part. The shown sums stay as the fallback for a server
+  // that sends no headers, plus and all, because a floor labeled as a
+  // floor is honest and an exact claim without the header is not.
+  // Replay all promises only replayable jobs: dead jobs of cancelled
+  // runs stay dead forever, so they count in the pile, never in the
+  // label, and the confirm names how many stay.
+  // The header pair validates together against the rows in the same
+  // response, never one header alone: replayable above total, a total
+  // below the shown rows, an untruncated total that disagrees with
+  // the shown sum, or a count past safe-integer range is a malformed
+  // pair, and either header failing discards both. Trusting one
+  // header while the other fell back produced labels like "5+ dead
+  // jobs" beside "Replay all (105)", and a zero header over shown
+  // rows hid the pile behind the empty state. The fallback is the
+  // shown sums with a plus whenever the view is incomplete, grouped
+  // truncation or a flat next cursor alike, and a null drain bound.
+  const shownTotal = grouped
     ? groups.reduce((sum, g) => sum + g.count, 0)
-    : Number(totalCount ?? jobs.length);
-  const replayable = grouped
+    : jobs.length;
+  const shownReplayable = grouped
     ? groups.reduce((sum, g) => sum + g.replayable_count, 0)
-    : Number(replayableCount ?? total);
-  const replayablePlus = grouped && truncated;
+    : jobs.filter((j) => j.run_status !== 'cancelled').length;
+  const incomplete = grouped ? truncated : nextCursor !== null;
+  const exactCount = (v) => {
+    if (typeof v !== 'string' || !/^\d+$/.test(v)) return null;
+    const n = Number(v);
+    return Number.isSafeInteger(n) ? n : null;
+  };
+  let exactTotal = exactCount(totalCount);
+  let exactReplayable = exactCount(replayableCount);
+  if (exactTotal === null || exactReplayable === null ||
+      exactReplayable > exactTotal ||
+      exactTotal < shownTotal || exactReplayable < shownReplayable ||
+      (!incomplete &&
+        (exactTotal !== shownTotal || exactReplayable !== shownReplayable))) {
+    exactTotal = null;
+    exactReplayable = null;
+  }
+  const total = exactTotal ?? shownTotal;
+  const replayable = exactReplayable ?? shownReplayable;
+  const totalPlus = exactTotal === null && incomplete;
+  const replayablePlus = exactReplayable === null && incomplete;
   state.deadCount = total;
   state.deadShown = grouped ? groups.length : jobs.length;
   state.deadLens = lens;
@@ -1256,7 +1292,7 @@ async function refreshDead(force = false, opts = {}) {
   // The filter select shows whenever there is a pile to scope, and stays
   // while a filter is active so an empty filtered pile can be unscoped.
   const filterHtml = deadFilterHtml(deadWf, total > 0 || !!deadWf);
-  const countLabel = grouped && truncated
+  const countLabel = totalPlus
     ? `${total}+ dead jobs`
     : `${total} dead ${total === 1 ? 'job' : 'jobs'}`;
   const replayLabel = `${replayable}${replayablePlus ? '+' : ''} dead ${replayable === 1 && !replayablePlus ? 'job' : 'jobs'}`;
@@ -1268,6 +1304,19 @@ async function refreshDead(force = false, opts = {}) {
          ? `<button class="ghost" id="replayAllBtn">Replay all (${replayable}${replayablePlus ? '+' : ''})</button>`
          : ''}
      </div>`;
+  // One muted line so the header numbers add up on screen, not only
+  // in the confirm: why Replay all is smaller than the pile, and
+  // that the group rows are the largest slice, not the whole list.
+  const noteParts = [];
+  if (!totalPlus && !replayablePlus && total > replayable) {
+    noteParts.push(`${total - replayable} cancelled-run ${total - replayable === 1 ? 'job stays' : 'jobs stay'} dead.`);
+  }
+  if (grouped && truncated && groups.length > 0) {
+    noteParts.push(`Showing the ${groups.length} largest ${groups.length === 1 ? 'group' : 'groups'}.`);
+  }
+  const noteHtml = noteParts.length > 0
+    ? `<div class="dead-note">${noteParts.join(' ')}</div>`
+    : '';
   const moreHtml = state.deadHasMore && depth < 500
     ? `<button class="ghost moreDeadBtn"${state.deadLoadingMore ? ' disabled' : ''}>${state.deadLoadingMore ? 'Loading...' : state.deadMoreError ? 'Could not load more. Try again' : grouped ? 'Show more groups' : 'Show older dead jobs'}</button>`
     : state.deadHasMore
@@ -1282,12 +1331,12 @@ async function refreshDead(force = false, opts = {}) {
         <div class="dead-group-head">
           <div class="name"><span class="dead-group-name" title="${esc(name)}">${esc(name)}</span><span class="pill dead">${esc(g.count)}</span></div>
           <div class="dead-group-actions">
-            ${g.replayable_count > 0 ? `<button class="ghost groupReplayBtn" data-group="${esc(g.key)}" data-count="${esc(g.replayable_count)}">Replay (${esc(g.replayable_count)})</button>` : ''}
+            ${g.replayable_count > 0 ? `<button class="ghost groupReplayBtn" data-group="${esc(g.key)}" data-count="${esc(g.replayable_count)}" data-total="${esc(g.count)}">Replay (${esc(g.replayable_count)})</button>` : ''}
             <button class="ghost groupBtn" data-group="${esc(g.key)}" aria-expanded="${expanded}">${expanded ? 'Hide jobs' : 'Show jobs'}</button>
           </div>
         </div>
         <div class="sub" title="${esc(g.last_error ?? '')}">${esc(g.last_error === null ? 'No error recorded' : g.last_error === '' ? 'Empty error recorded' : g.last_error)}</div>
-        <div class="sub">${g.min_attempts === g.max_attempts ? `${esc(g.min_attempts)} attempt${g.min_attempts === 1 ? '' : 's'} each` : `${esc(g.min_attempts)} to ${esc(g.max_attempts)} attempts`} &middot; ${esc(fmtRange(g.oldest_at, g.newest_at))}</div>
+        <div class="sub">${g.min_attempts === g.max_attempts ? `${esc(g.min_attempts)} attempt${g.min_attempts === 1 ? '' : 's'}${g.count === 1 ? '' : ' each'}` : `${esc(g.min_attempts)} to ${esc(g.max_attempts)} attempts`} &middot; ${esc(fmtRange(g.oldest_at, g.newest_at))}</div>
       </div>` +
       (expanded
         ? `<div class="dead-group-jobs">` +
@@ -1304,7 +1353,7 @@ async function refreshDead(force = false, opts = {}) {
   const html = total === 0
     ? `<div class="row dead-head" style="padding:0 8px 10px 8px">${deadViewHtml()}${filterHtml}</div>` +
       `<p class="empty">${deadWf ? 'No dead jobs for this workflow.' : 'No dead jobs.'}</p>`
-    : headHtml +
+    : headHtml + noteHtml +
       (grouped
         ? groups.map(groupHtml).join('')
         : jobs.map((j) => deadJobRowHtml(j, deadWf)).join('')) +
@@ -1408,9 +1457,18 @@ async function refreshDead(force = false, opts = {}) {
   // One drain for Replay all and Replay group: scope is fixed at
   // click time, the card locks so it cannot claim a different scope
   // than the one replaying, and bounded batches of 100 run until the
-  // scoped pile is empty. Stop if a batch replays nothing (the rest
-  // are locked by another replay), so this can never spin.
-  const drainDead = async (btn, qs, intent) => {
+  // confirmed count is replayed (item 24). The count is the bound,
+  // not just the label: draining until the pile reads empty would
+  // sweep up jobs that died after the confirm, more than the
+  // operator agreed to, and a fixed batch cap would silently stop
+  // short of a pile bigger than the cap. Each batch asks for at most
+  // what is left of the confirmed count, so the drain can neither
+  // overshoot it nor stop early while batches keep replaying. Stop
+  // if a batch replays nothing (the rest are locked by another
+  // replay), so this can never spin. A null count is the no-headers
+  // fallback, where the exact scope is unknown: drain until empty,
+  // capped at 100 batches like before.
+  const drainDead = async (btn, qs, intent, count) => {
     if (document.activeElement === btn) state.deadFocusIntent = intent;
     btn.disabled = true;
     state.replayingAll = true;
@@ -1420,9 +1478,23 @@ async function refreshDead(force = false, opts = {}) {
     if (viewSel) viewSel.disabled = true;
     el.querySelectorAll('.replayBtn, .moreDeadBtn, .groupBtn, .groupReplayBtn, .moreGroupJobsBtn, #replayAllBtn').forEach((b) => { b.disabled = true; });
     try {
-      for (let i = 0; i < 100; i++) {
-        const r = await api(qs, { method: 'POST', body: '{}' });
-        if (r.remaining === 0 || r.replayed === 0) break;
+      let left = count;
+      for (let i = 0; left === null ? i < 100 : left > 0; i++) {
+        const limit = left === null ? 100 : Math.min(100, left);
+        const r = await api(`${qs}&limit=${limit}`, { method: 'POST', body: '{}' });
+        // A malformed count must stop the drain, never steer it: a
+        // null replayed would spin forever asking the same batch,
+        // and a negative one would grow the limit past the confirmed
+        // count. Anything but an integer inside the limit sent, with
+        // a sane remaining, alerts and unlocks like a failed batch.
+        if (!Number.isSafeInteger(r?.replayed) || r.replayed < 0 ||
+            r.replayed > limit ||
+            !Number.isSafeInteger(r?.remaining) || r.remaining < 0) {
+          throw new Error('Replay returned an invalid count. Stopping.');
+        }
+        if (r.replayed === 0) break;
+        if (left !== null) left -= r.replayed;
+        if (r.remaining === 0) break;
       }
     } catch (err) {
       alert(err.message);
@@ -1442,11 +1514,14 @@ async function refreshDead(force = false, opts = {}) {
   };
   $('replayAllBtn')?.addEventListener('click', async (event) => {
     const scope = deadWf ? ` for ${selectedWf ? wfLabel(selectedWf) : 'this workflow'}` : '';
-    if (!confirm(`Replay ${replayLabel}${scope}?`)) return;
+    const stay = !totalPlus && !replayablePlus && total > replayable
+      ? ` ${total - replayable} cancelled-run ${total - replayable === 1 ? 'job stays' : 'jobs stay'} dead.`
+      : '';
+    if (!confirm(`Replay ${replayLabel}${scope}?${stay}`)) return;
     const qs = deadWf
       ? `/jobs/replay?status=dead&workflowId=${encodeURIComponent(deadWf)}`
       : '/jobs/replay?status=dead';
-    await drainDead(event.currentTarget, qs, 'all');
+    await drainDead(event.currentTarget, qs, 'all', replayablePlus ? null : replayable);
   });
   // Replay one group (item 19): the downstream behind this failure
   // recovered, the rest of the pile did not. The key already names
@@ -1456,9 +1531,13 @@ async function refreshDead(force = false, opts = {}) {
     btn.addEventListener('click', async () => {
       if (state.replayingAll) return;
       const n = Number(btn.dataset.count);
-      if (!confirm(`Replay ${n} dead ${n === 1 ? 'job' : 'jobs'} in this group?`)) return;
+      const groupTotal = Number(btn.dataset.total);
+      const stay = groupTotal > n
+        ? ` ${groupTotal - n} cancelled-run ${groupTotal - n === 1 ? 'job stays' : 'jobs stay'} dead.`
+        : '';
+      if (!confirm(`Replay ${n} dead ${n === 1 ? 'job' : 'jobs'} in this group?${stay}`)) return;
       const qs = `/jobs/replay?status=dead&group=${encodeURIComponent(btn.dataset.group)}`;
-      await drainDead(btn, qs, `groupreplay:${btn.dataset.group}`);
+      await drainDead(btn, qs, `groupreplay:${btn.dataset.group}`, n);
     });
   });
   el.querySelectorAll('.replayBtn').forEach((btn) => {

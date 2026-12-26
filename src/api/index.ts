@@ -1110,13 +1110,37 @@ const JOB_RUN_JOIN = `${JOB_GROUP_JOINS}
 // workflow, the same scope the flat list and batch replay take, and a
 // workflow that does not exist is an empty pile, not an error. The
 // limit bounds groups, not jobs: one row past the limit sets
-// X-Truncated, so a caller summing counts knows the total is a floor,
-// never a silent exact number. There is no cursor: group order rides
+// X-Truncated, so a caller knows smaller groups are cut off. The exact
+// pile size and replayable size for the scope ride X-Total-Count and
+// X-Replayable-Count, the same headers the flat list sends (item 24),
+// so the Replay all label and confirm state the exact scope even when
+// the group rows are truncated: a floor with a plus does not say
+// whether the number is the scope or only the shown part. There is no
+// cursor: group order rides
 // on counts that change as jobs die and replay, so a keyset position
 // would name a place that stops existing between pages. Raising the
 // limit is the way to see smaller groups, and the flat list pages
 // every job regardless. Registered before /jobs/:id so the literal
 // segment wins over the id parameter.
+// Exact dead pile size and replayable size for one scope, shared by
+// the grouped and flat lists so both headers mean the same thing.
+// Cancelled-run jobs count in the pile, never in replayable: they stay
+// dead forever. Matched as lowercased payload text, the batch replay
+// pick's own rule, so poison payloads count as replayable, which they
+// are, and an uppercase runId still matches its cancelled run.
+const DEAD_PILE_COUNTS_SQL = `
+  SELECT count(*)::int AS total,
+         count(*) FILTER (
+           WHERE coalesce(lower(payload->>'runId'), '') NOT IN (
+             SELECT id::text FROM workflow_runs WHERE status = 'cancelled'
+           )
+         )::int AS replayable
+  FROM jobs
+  WHERE status = 'dead'
+    AND ($1::uuid IS NULL OR lower(payload->>'runId') IN (
+      SELECT id::text FROM workflow_runs WHERE workflow_id = $1::uuid
+    ))`;
+
 app.get('/jobs/groups', handle(async (req, res) => {
   const unknown = unknownQueryParam(req, ['workflowId', 'limit']);
   if (unknown !== null) {
@@ -1138,7 +1162,16 @@ app.get('/jobs/groups', handle(async (req, res) => {
     res.status(400).json({ error: 'limit must be an integer between 1 and 500' });
     return;
   }
-  const { rows } = await pool.query(
+  // Group rows and exact counts in one REPEATABLE READ snapshot: read
+  // separately, a death or replay landing between the two statements
+  // could make the exact total smaller than the sum of the groups on
+  // screen, and the label would contradict the rows under it.
+  const client = await pool.connect();
+  let rows;
+  let counts;
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    ({ rows } = await client.query(
     `SELECT ${deadGroupKeySql('r.workflow_id', 'le.error')} AS key,
             r.workflow_id, w.name AS workflow_name, le.error AS last_error,
             count(*)::int AS count,
@@ -1156,12 +1189,23 @@ app.get('/jobs/groups', handle(async (req, res) => {
               r.workflow_id ASC NULLS LAST
      LIMIT $2`,
     [workflowId, limit + 1],
-  );
-  // Truncation rides the header, so the same no-store rule as the
-  // paged lists applies: a cached response must never keep claiming
-  // truncation after the pile shrank to fit, or hide it after growth.
+    ));
+    ({ rows: counts } = await client.query(DEAD_PILE_COUNTS_SQL, [workflowId]));
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  // Truncation and the exact counts ride headers, so the same no-store
+  // rule as the paged lists applies: a cached response must never keep
+  // claiming truncation after the pile shrank to fit, hide it after
+  // growth, or state a pile size the rows no longer add up to.
   res.set('Cache-Control', 'no-store');
   if (rows.length > limit) res.set('X-Truncated', 'true');
+  res.set('X-Total-Count', String(counts[0].total));
+  res.set('X-Replayable-Count', String(counts[0].replayable));
   res.json(rows.slice(0, limit));
 }));
 
@@ -1308,36 +1352,38 @@ app.get('/jobs', handle(async (req, res) => {
     return;
   }
   const group = typeof req.query.group === 'string' ? req.query.group : null;
-  const { rows } = group === null
-    ? await pool.query(JOB_LIST_SELECT, [
-        status ?? null, workflowId, ...cursorParams(cursor), limit + 1,
-      ])
-    : await pool.query(JOB_GROUP_SELECT, [
-        status ?? null, workflowId, ...cursorParams(cursor), limit + 1, group,
-      ]);
-  if (status === 'dead') {
-    // Exact pile size and replayable size for this scope ride the
-    // headers, so the UI count and the Replay all label never promise
-    // jobs a replay cannot touch: dead jobs of cancelled runs stay
-    // dead forever, and a window size is not a pile size. The group
-    // filter does not narrow these counts; they describe the scope
-    // batch replay would drain. Same cancelled exclusion as batch
-    // replay, matched as lowercased payload text so poison payloads
-    // count as replayable, which they are.
-    const { rows: counts } = await pool.query(
-      `SELECT count(*)::int AS total,
-              count(*) FILTER (
-                WHERE coalesce(lower(payload->>'runId'), '') NOT IN (
-                  SELECT id::text FROM workflow_runs WHERE status = 'cancelled'
-                )
-              )::int AS replayable
-       FROM jobs
-       WHERE status = 'dead'
-         AND ($1::uuid IS NULL OR lower(payload->>'runId') IN (
-           SELECT id::text FROM workflow_runs WHERE workflow_id = $1::uuid
-         ))`,
-      [workflowId],
-    );
+  // Exact pile size and replayable size for this scope ride the
+  // headers, so the UI count and the Replay all label never promise
+  // jobs a replay cannot touch: dead jobs of cancelled runs stay
+  // dead forever, and a window size is not a pile size. The group
+  // filter does not narrow these counts; they describe the scope
+  // batch replay would drain. Rows and counts read in one REPEATABLE
+  // READ snapshot (item 24, the grouped list rule): separately, a
+  // death or replay between the statements could make the exact
+  // total contradict the rows in the same response.
+  const client = await pool.connect();
+  let rows;
+  let counts = null;
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    ({ rows } = group === null
+      ? await client.query(JOB_LIST_SELECT, [
+          status ?? null, workflowId, ...cursorParams(cursor), limit + 1,
+        ])
+      : await client.query(JOB_GROUP_SELECT, [
+          status ?? null, workflowId, ...cursorParams(cursor), limit + 1, group,
+        ]));
+    if (status === 'dead') {
+      ({ rows: counts } = await client.query(DEAD_PILE_COUNTS_SQL, [workflowId]));
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  if (counts !== null) {
     res.set('X-Total-Count', String(counts[0].total));
     res.set('X-Replayable-Count', String(counts[0].replayable));
   }
