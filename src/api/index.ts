@@ -15,8 +15,7 @@ import {
   rerunRun,
   scheduleRun,
   triggerWorkflow,
-  jsonDepthExceeds,
-  MAX_JSON_DEPTH,
+  runInputError,
   validateDefinition,
 } from '../lib/executor.js';
 import {
@@ -116,12 +115,13 @@ function handle(fn: AsyncHandler): express.RequestHandler {
 }
 
 /**
- * The action endpoints (cancel, rerun, single and batch replay) take no body and
+ * The action endpoints (cancel, single and batch replay) take no body and
  * no stray parameters: an ignored field or query key would mean acting on
  * a wider scope than the operator asked for. A non-JSON body is rejected
  * too, since the JSON parser would otherwise silently drop it. Returns an
  * error message, or null when the request is clean. `allowedQuery` names
- * the query keys the endpoint actually reads.
+ * the query keys the endpoint actually reads. Re-run is the one action
+ * with a body: an optional edited input, parsed just as strictly below.
  */
 /**
  * Query keys as they arrived in the URL, not as the query parser kept
@@ -156,15 +156,21 @@ function unknownQueryParam(
   return unknown === undefined ? null : unknown;
 }
 
+// Did a body actually arrive, and was it JSON? A chunked body carries
+// no content-length, so transfer-encoding is body evidence too. Media
+// types are case-insensitive.
+function bodyEvidence(req: express.Request): { hasBody: boolean; isJson: boolean } {
+  const length = Number(req.header('content-length') ?? 0);
+  const hasBody = length > 0 || req.header('transfer-encoding') !== undefined;
+  const type = (req.header('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  return { hasBody, isJson: type === 'application/json' };
+}
+
 function noBodyError(req: express.Request, allowedQuery: string[]): string | null {
   const unknown = queryKeys(req).filter((k) => !allowedQuery.includes(k));
   if (unknown.length > 0) return `unknown query parameter: ${unknown[0]}`;
-  const length = Number(req.header('content-length') ?? 0);
-  // A chunked body carries no content-length, so transfer-encoding is
-  // body evidence too. Media types are case-insensitive.
-  const hasBody = length > 0 || req.header('transfer-encoding') !== undefined;
-  const type = (req.header('content-type') ?? '').split(';')[0].trim().toLowerCase();
-  if (hasBody && type !== 'application/json') {
+  const { hasBody, isJson } = bodyEvidence(req);
+  if (hasBody && !isJson) {
     return 'this endpoint takes no body';
   }
   // Any parsed body counts, scalar and null included, except the empty
@@ -424,10 +430,12 @@ app.post('/workflows/:id/run', handle(async (req, res) => {
     res.status(404).json({ error: 'workflow not found' });
     return;
   }
-  // Caller-controlled input gets the same depth bound as definitions:
-  // stringifying a 5000-deep body would overflow the stack into a 500.
-  if (jsonDepthExceeds(req.body, MAX_JSON_DEPTH)) {
-    res.status(400).json({ error: `input is nested too deeply (over ${MAX_JSON_DEPTH} levels)` });
+  // Caller-controlled input must store as sent (runInputError): the
+  // depth bound definitions get, plus finite numbers and strings
+  // jsonb can hold, so nothing silently stores as something else.
+  const inputError = runInputError(req.body);
+  if (inputError) {
+    res.status(400).json({ error: inputError });
     return;
   }
   const { runId, jobId } = await scheduleRun({
@@ -485,8 +493,9 @@ app.post('/workflows/:id/trigger', handle(async (req, res) => {
     res.status(400).json({ error: 'event id must be 1 to 255 characters' });
     return;
   }
-  if (jsonDepthExceeds(req.body, MAX_JSON_DEPTH)) {
-    res.status(400).json({ error: `input is nested too deeply (over ${MAX_JSON_DEPTH} levels)` });
+  const inputError = runInputError(req.body);
+  if (inputError) {
+    res.status(400).json({ error: inputError });
     return;
   }
   const result = await triggerWorkflow({
@@ -1066,13 +1075,50 @@ app.post('/runs/:id/cancel', handle(async (req, res) => {
 // dead-letter replay, which resumes the original run from its ledger.
 // A running run is a 400, because re-running it would silently duplicate
 // work in flight: cancel it first, or wait for it to finish.
+//
+// The operator may edit the input first (phase 4, item 25): the body is
+// optional, and {"input": ...} replaces the copied input whole, null
+// and scalars included, so presence of the field is the edit, never
+// its truthiness. No body, or an empty object, is the old same-input
+// re-run. Anything else is strict like the other actions: an unknown
+// field, a non-object body, a non-JSON body, or a stray query key is a
+// 400, because an ignored edit would re-run the wrong input while
+// looking like it took the right one. The edited input gets the same
+// store-as-sent rules as a manual or webhook input (runInputError).
 app.post('/runs/:id/rerun', handle(async (req, res) => {
-  const bodyError = noBodyError(req, []);
-  if (bodyError) {
-    res.status(400).json({ error: bodyError === 'this endpoint takes no body' ? 'rerun takes no body' : bodyError });
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
-  const result = await rerunRun(req.params.id);
+  const { hasBody, isJson } = bodyEvidence(req);
+  if (hasBody && !isJson) {
+    res.status(400).json({ error: 'rerun body must be JSON' });
+    return;
+  }
+  let override: { input: unknown } | undefined;
+  if (hasBody) {
+    const body = req.body as unknown;
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'rerun body must be an object, like {"input": {...}}' });
+      return;
+    }
+    const unknownField = Object.keys(body).find((k) => k !== 'input');
+    if (unknownField !== undefined) {
+      res.status(400).json({ error: `unknown field: ${unknownField}` });
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'input')) {
+      const input = (body as { input: unknown }).input;
+      const inputError = runInputError(input);
+      if (inputError) {
+        res.status(400).json({ error: inputError });
+        return;
+      }
+      override = { input };
+    }
+  }
+  const result = await rerunRun(req.params.id, override);
   if (!result.ok) {
     if (result.reason === 'not_found') {
       res.status(404).json({ error: 'run not found' });
@@ -1086,6 +1132,7 @@ app.post('/runs/:id/rerun', handle(async (req, res) => {
     jobId: result.jobId,
     workflowId: result.workflowId,
     rerunOf: result.rerunOf,
+    inputEdited: override !== undefined,
   });
 }));
 

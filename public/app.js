@@ -135,6 +135,13 @@ const state = {
   // Re-run is not idempotent, so the guard lives in state, like
   // replayingAll, and both surfaces render from it.
   cancelling: new Set(), rerunning: new Set(),
+  // The re-run confirm is a dialog with the input editable (phase 4,
+  // item 25). rerunOpening names the run whose input is being fetched
+  // to prefill it, so a double tap cannot open it twice; rerunDialog
+  // holds the open dialog's run, its original input, and whether the
+  // confirm request is in flight, so Cancel and Esc cannot orphan a
+  // request or lose an edit to a failed one.
+  rerunOpening: null, rerunDialog: null,
   detailKey: null,
 };
 
@@ -494,15 +501,24 @@ function captureActionFocus(runId) {
 
 // A failed action never renders, so its focus intent must not
 // survive to yank focus on a later tick. Hand focus back to the
-// re-enabled button now if it was lost, then clear the intent.
+// re-enabled button now if it was lost, then clear the intent. When
+// the button is gone or still disabled (the row left the list
+// mid-flight), land on the Runs title instead of BODY, the same
+// fallback the re-run dialog close uses, so the next Tab does not
+// restart at the top of the page.
 function clearActionFocus(runId, listClass, detailId) {
   const lost = !document.activeElement || document.activeElement === document.body;
-  if (lost && state.runFocusIntent === runId) {
-    document.querySelector(`#runList .${listClass}[data-run="${runId}"]`)
-      ?.focus({ preventScroll: true });
+  const wanted = state.runFocusIntent === runId ||
+    state.detailFocusIntent === runId;
+  let target = null;
+  if (state.runFocusIntent === runId) {
+    target = document.querySelector(`#runList .${listClass}[data-run="${runId}"]`);
+  } else if (state.detailFocusIntent === runId) {
+    target = $(detailId);
   }
-  if (lost && state.detailFocusIntent === runId) {
-    $(detailId)?.focus({ preventScroll: true });
+  if (lost && wanted) {
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+    else $('runsTitle').focus({ preventScroll: true });
   }
   if (state.runFocusIntent === runId) state.runFocusIntent = null;
   if (state.detailFocusIntent === runId) state.detailFocusIntent = null;
@@ -535,37 +551,195 @@ async function cancelRun(runId, btn) {
   }
 }
 
+// Canonical JSON for comparing the edited input with the original:
+// key order and whitespace are not an edit, so an untouched or merely
+// reformatted input sends no override and the server copies the
+// original row exactly, numbers and all.
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    return `{${Object.keys(value).sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+// The edited input gets the server's input rules before canonicalJson
+// recurses over it: nesting past 100 levels would overflow the stack
+// in the compare and the click would silently do nothing, a number
+// past the double range (1e999) parses to Infinity and would store
+// as null, and a lone surrogate or NUL cannot store in jsonb at all.
+// Iterative, because the whole point is surviving deep input. The
+// messages match the API's, so the inline error reads the same
+// whichever side catches it.
+function editedInputError(value) {
+  const stack = [[value, 0]];
+  while (stack.length > 0) {
+    const [v, depth] = stack.pop();
+    if (depth > 100) return 'input is nested too deeply (over 100 levels)';
+    if (typeof v === 'number' && !Number.isFinite(v)) {
+      return 'input numbers must be finite';
+    }
+    if (typeof v === 'string') {
+      for (let i = 0; i < v.length; i++) {
+        const c = v.charCodeAt(i);
+        if (c === 0) return 'input strings cannot contain NUL';
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = v.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) {
+            return 'input strings cannot contain lone surrogates';
+          }
+          i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return 'input strings cannot contain lone surrogates';
+        }
+      }
+    }
+    if (Array.isArray(v)) {
+      for (const x of v) stack.push([x, depth + 1]);
+    } else if (v !== null && typeof v === 'object') {
+      for (const k of Object.keys(v)) stack.push([k, depth + 1]);
+      for (const x of Object.values(v)) stack.push([x, depth + 1]);
+    }
+  }
+  return null;
+}
+
+// Re-run opens a dialog prefilled with the run's input (phase 4,
+// item 25), fetched fresh so the editor shows what the run actually
+// ran with, not a stale list row. A running run is refused here with
+// the server's own words instead of opening an editor for a re-run
+// that cannot start; the server still has the final say at confirm.
 async function rerunRun(runId, btn) {
-  if (state.rerunning.has(runId)) return;
-  if (!confirm('Re-run this run? A fresh run starts with the same input, and every step fires again.')) return;
+  if (state.rerunning.has(runId) || state.rerunOpening !== null ||
+      state.rerunDialog !== null) return;
   captureActionFocus(runId);
-  state.rerunning.add(runId);
-  setActionDisabled('rerun', runId, true);
-  let created = null;
+  state.rerunOpening = runId;
+  let run = null;
   try {
-    created = await api(`/runs/${runId}/rerun`, { method: 'POST', body: '{}' });
+    run = await api(`/runs/${runId}`);
   } catch (err) {
     alert(err.message);
   } finally {
-    state.rerunning.delete(runId);
-    if (!created) {
-      setActionDisabled('rerun', runId, false);
-      clearActionFocus(runId, 'rerunBtn', 'rerunRunBtn');
-    }
+    state.rerunOpening = null;
   }
-  // Refresh errors are not re-run errors: the fresh run exists either
-  // way, and an alert here would invite a duplicate re-run.
-  if (created) {
-    // Focus intent follows the successor run into its detail, from
-    // either surface: the depth reset in clearRunStatus clears list
-    // intent, and the detail action is where the operator lands.
-    const hadFocus = state.runFocusIntent === runId ||
-      state.detailFocusIntent === runId;
-    clearRunStatus();
-    if (hadFocus) state.detailFocusIntent = created.runId;
-    await refreshRuns().catch(() => {});
-    await selectRun(created.runId).catch(() => {});
+  if (!run) {
+    clearActionFocus(runId, 'rerunBtn', 'rerunRunBtn');
+    return;
   }
+  if (run.status === 'running') {
+    alert('run is still running, cancel it or wait for it to finish before re-running');
+    clearActionFocus(runId, 'rerunBtn', 'rerunRunBtn');
+    return;
+  }
+  const input = Object.prototype.hasOwnProperty.call(run, 'input') ? run.input : {};
+  // Snapshot where focus came from now: the 5s tick consumes and
+  // clears both focus intents on any rebuild while the dialog is
+  // open (focus inside the dialog reads as not lost), so by close
+  // time the intents no longer say where focus should land.
+  const focusSurface = state.detailFocusIntent === runId ? 'detail'
+    : state.runFocusIntent === runId ? 'list' : null;
+  state.rerunDialog = {
+    runId, original: input, submitting: false, created: null, focusSurface,
+  };
+  $('rerunInput').value = JSON.stringify(input, null, 2);
+  $('rerunInput').disabled = false;
+  $('rerunError').textContent = '';
+  $('rerunCancelBtn').disabled = false;
+  $('rerunConfirmBtn').disabled = false;
+  $('rerunDialog').showModal();
+  $('rerunInput').focus();
+  // Focus alone lands the cursor at the end and scrolls the first
+  // lines out of view: the operator reads the input from the top.
+  $('rerunInput').setSelectionRange(0, 0);
+  $('rerunInput').scrollTop = 0;
+}
+
+// Confirm stays in the dialog while the request is in flight: a
+// failure (the run started again, the input is nested too deeply)
+// shows inline with the edit intact, instead of an alert after the
+// dialog closed and the edit lost. Invalid JSON never leaves the
+// page. Only a created run closes the dialog.
+async function confirmRerun() {
+  const ctx = state.rerunDialog;
+  if (!ctx || ctx.submitting) return;
+  let body = '{}';
+  let edited;
+  try {
+    edited = JSON.parse($('rerunInput').value);
+  } catch {
+    $('rerunError').textContent =
+      'Input is not valid JSON. Fix it, or cancel to keep the original.';
+    $('rerunInput').focus();
+    return;
+  }
+  const inputError = editedInputError(edited);
+  if (inputError) {
+    $('rerunError').textContent = inputError;
+    $('rerunInput').focus();
+    return;
+  }
+  if (canonicalJson(edited) !== canonicalJson(ctx.original)) {
+    body = JSON.stringify({ input: edited });
+  }
+  ctx.submitting = true;
+  state.rerunning.add(ctx.runId);
+  setActionDisabled('rerun', ctx.runId, true);
+  $('rerunInput').disabled = true;
+  $('rerunCancelBtn').disabled = true;
+  $('rerunConfirmBtn').disabled = true;
+  $('rerunError').textContent = '';
+  try {
+    ctx.created = await api(`/runs/${ctx.runId}/rerun`, { method: 'POST', body });
+  } catch (err) {
+    ctx.submitting = false;
+    state.rerunning.delete(ctx.runId);
+    setActionDisabled('rerun', ctx.runId, false);
+    $('rerunInput').disabled = false;
+    $('rerunCancelBtn').disabled = false;
+    $('rerunConfirmBtn').disabled = false;
+    $('rerunError').textContent = err.message;
+    $('rerunConfirmBtn').focus();
+    return;
+  }
+  state.rerunning.delete(ctx.runId);
+  $('rerunDialog').close();
+}
+
+// The dialog closing is where focus and the successor run land,
+// however it closed. Cancel and Esc hand focus back to the Re-run
+// button the operator came from, which a tick may have rebuilt while
+// the dialog was open. A created run follows the old path: focus
+// intent moves to the successor, the status filter clears so the
+// fresh run is visible, and refresh errors stay silent because the
+// run exists either way and an alert would invite a duplicate.
+async function rerunDialogClosed() {
+  const ctx = state.rerunDialog;
+  state.rerunDialog = null;
+  if (!ctx) return;
+  if (!ctx.created) {
+    // Hand focus back explicitly from the snapshot: the tick may
+    // have rebuilt the button (or flipped it to Cancel when the run
+    // went back to running) and eaten the intents, and the native
+    // dialog return target is the detached old button.
+    if (state.runFocusIntent === ctx.runId) state.runFocusIntent = null;
+    if (state.detailFocusIntent === ctx.runId) state.detailFocusIntent = null;
+    const target = ctx.focusSurface === 'detail'
+      ? (state.selectedRun === ctx.runId
+        ? $('cancelRunBtn') ?? $('rerunRunBtn') : null)
+      : ctx.focusSurface === 'list'
+        ? document.querySelector(
+          `#runList .cancelBtn[data-run="${ctx.runId}"], #runList .rerunBtn[data-run="${ctx.runId}"]`)
+        : null;
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+    else if (ctx.focusSurface !== null) $('runsTitle').focus({ preventScroll: true });
+    return;
+  }
+  const hadFocus = ctx.focusSurface !== null;
+  clearRunStatus();
+  if (hadFocus) state.detailFocusIntent = ctx.created.runId;
+  await refreshRuns().catch(() => {});
+  await selectRun(ctx.created.runId).catch(() => {});
 }
 
 // Pretty JSON for the detail view, capped: a poison huge input or
@@ -2012,6 +2186,15 @@ window.addEventListener('pageshow', () => {
 }
 $('createBtn').addEventListener('click', createWorkflow);
 $('saveSecretBtn').addEventListener('click', saveSecret);
+$('rerunConfirmBtn').addEventListener('click', confirmRerun);
+$('rerunCancelBtn').addEventListener('click', () => $('rerunDialog').close());
+// Esc fires cancel before close: while a confirm is in flight it must
+// not close, or the request would land with no dialog to report to
+// and a second re-run could start behind it.
+$('rerunDialog').addEventListener('cancel', (e) => {
+  if (state.rerunDialog?.submitting) e.preventDefault();
+});
+$('rerunDialog').addEventListener('close', rerunDialogClosed);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
 
 async function tick() {

@@ -371,6 +371,53 @@ export function jsonDepthExceeds(value: unknown, max: number): boolean {
   return false;
 }
 
+/**
+ * Why a caller-supplied run input cannot be stored, or null when it
+ * can. One rule for manual, webhook, and edited re-run
+ * inputs, because all three land in the same jsonb column: past the
+ * depth bound stringifying overflows, a number past the double range
+ * (1e999) parses to Infinity and would silently store as null, and
+ * a lone surrogate or NUL makes Postgres reject the insert as a 500.
+ * Each is a clear 400 instead, so an input never looks accepted
+ * while storing something else. Iterative for the depth reason.
+ */
+export function runInputError(value: unknown): string | null {
+  const stack: Array<[unknown, number]> = [[value, 0]];
+  while (stack.length > 0) {
+    const [v, depth] = stack.pop() as [unknown, number];
+    if (depth > MAX_JSON_DEPTH) {
+      return `input is nested too deeply (over ${MAX_JSON_DEPTH} levels)`;
+    }
+    if (typeof v === 'number' && !Number.isFinite(v)) {
+      return 'input numbers must be finite';
+    }
+    if (typeof v === 'string') {
+      for (let i = 0; i < v.length; i++) {
+        const c = v.charCodeAt(i);
+        if (c === 0) return 'input strings cannot contain NUL';
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = v.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) {
+            return 'input strings cannot contain lone surrogates';
+          }
+          i++;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return 'input strings cannot contain lone surrogates';
+        }
+      }
+    }
+    if (Array.isArray(v)) {
+      for (const x of v) stack.push([x, depth + 1]);
+    } else if (v !== null && typeof v === 'object') {
+      // Keys are strings jsonb must hold too: a lone surrogate or NUL
+      // in a key rejects the insert exactly like one in a value.
+      for (const k of Object.keys(v)) stack.push([k, depth + 1]);
+      for (const x of Object.values(v)) stack.push([x, depth + 1]);
+    }
+  }
+  return null;
+}
+
 export function validateDefinition(
   def: unknown,
   opts: { allowReservedStepIds?: boolean } = {},
@@ -866,7 +913,13 @@ export type RerunResult =
  * proceeds from the cancelled run, re-run first and it is refused.
  *
  * The input is copied from the original run row (migration 014), not
- * from a job payload that may already be cleaned up. The definition is
+ * from a job payload that may already be cleaned up, unless the
+ * operator edited it in the re-run confirm (phase 4, item 25): an
+ * override replaces the copy whole, null and scalars included, which
+ * is why it rides in a wrapper object instead of a bare value that
+ * could not tell "no edit" from "edited to null". The original row
+ * is never rewritten either way, so the chain still shows what each
+ * run actually ran with. The definition is
  * read live at execution like every run, so a re-run after a PATCH uses
  * the fixed definition: that is the point. A webhook original does not
  * touch webhook_deliveries: no event id is reused, so dedupe never
@@ -875,11 +928,17 @@ export type RerunResult =
  * points at the original, so a chain of hand retries reads as a chain.
  * Concurrency caps and run deadlines apply to the new run as usual.
  */
-export async function rerunRun(runId: string): Promise<RerunResult> {
-  return retryOnDeadlock(() => rerunRunOnce(runId));
+export async function rerunRun(
+  runId: string,
+  override?: { input: unknown },
+): Promise<RerunResult> {
+  return retryOnDeadlock(() => rerunRunOnce(runId, override));
 }
 
-async function rerunRunOnce(rawRunId: string): Promise<RerunResult> {
+async function rerunRunOnce(
+  rawRunId: string,
+  override?: { input: unknown },
+): Promise<RerunResult> {
   // UUIDs are case-insensitive on the way in; normalize once so the
   // response and the stored rerun_of agree byte for byte.
   const runId = rawRunId.toLowerCase();
@@ -906,7 +965,7 @@ async function rerunRunOnce(rawRunId: string): Promise<RerunResult> {
         workflowId: rows[0].workflow_id as string,
         workflowName: rows[0].workflow_name as string,
         trigger: 'rerun',
-        input: rows[0].input,
+        input: override === undefined ? rows[0].input : override.input,
         rerunOf: runId,
       },
       client,
