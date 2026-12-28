@@ -148,14 +148,14 @@ const state = {
   // close handler can land focus deterministically even though the
   // tick rebuilds the workflow list meanwhile.
   runDialog: null, runOpening: null, pausing: new Set(),
-  // Duplicate and edit dialogs (phase 4, items 29 and 30) follow the
-  // Run dialog rules: one dialog at a time across all four, confirm
-  // failures stay inline with the edit intact, and a fresh webhook
+  // Duplicate, edit, and delete dialogs (phase 4, items 29 to 31)
+  // follow the Run dialog rules: one dialog at a time across all
+  // five, confirm failures stay inline, and a fresh webhook
   // secret is shown inside the dialog because shown-once text below
   // the fold is shown-never. wfOpening names the workflow whose
   // fresh row is being fetched to prefill, so a double tap cannot
   // open either dialog twice.
-  dupDialog: null, editDialog: null, wfOpening: null,
+  dupDialog: null, editDialog: null, deleteDialog: null, wfOpening: null,
   // A press down on a workflow row or Run button defers the tick
   // rebuild until release, the run list rule: rebuilding under a
   // finger or a held Space key destroys the pressed element before
@@ -193,7 +193,11 @@ async function api(path, opts) {
     headers: { 'content-type': 'application/json', ...(opts?.headers ?? {}) },
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `request failed: ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `request failed: ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -202,7 +206,11 @@ async function api(path, opts) {
 async function apiPage(path) {
   const res = await fetch(path, { headers: { 'content-type': 'application/json' } });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `request failed: ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `request failed: ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return {
     data,
     nextCursor: res.headers.get('x-next-cursor'),
@@ -280,6 +288,82 @@ async function refreshHealth() {
   }
 }
 
+// A workflow that no longer exists (deleted here, in another tab,
+// or behind a lost response) must let go of every surface at once:
+// selection, runs, detail, secrets with live Delete buttons, the
+// dead-letter filter, the Metrics row, and the one-time webhook
+// secret box. Local pruning first, so a failed refresh cannot leave
+// a ghost workflow selectable.
+function forgetWorkflow(wfId) {
+  state.workflows = state.workflows.filter((w) => w.id !== wfId);
+  document.querySelectorAll('#workflowList .row[data-wf]').forEach((row) => {
+    if (row.dataset.wf === wfId) row.remove();
+  });
+  document.querySelectorAll('#metricsList tr[data-wf]').forEach((tr) => {
+    if (tr.dataset.wf === wfId) tr.remove();
+  });
+  if (!document.querySelector('#metricsList tr[data-wf]') &&
+      document.querySelector('#metricsList table')) {
+    $('metricsList').innerHTML =
+      `<p class="empty">${state.metricsWindow === 'all' ? 'No runs yet.' : 'No runs in this window.'}</p>`;
+  }
+  let deadPruned = false;
+  document.querySelectorAll('#deadList [data-wf]').forEach((row) => {
+    if (row.dataset.wf === wfId) { row.remove(); deadPruned = true; }
+  });
+  if (deadPruned) {
+    // Header counts and Replay all named the pruned rows; rather
+    // than decrement arithmetic that can drift, show the refreshing
+    // state until the next dead refresh lands. A failed refresh
+    // leaves this honest placeholder, never a ghost group with a
+    // live Replay button.
+    state.deadHtml = null;
+    $('deadList').innerHTML = '<p class="empty">Dead letters are refreshing.</p>';
+  }
+  const wfCount = document.querySelector('#workflowList .wf-count');
+  if (wfCount) {
+    const m = wfCount.textContent.match(/^(\d+) of (\d+)$/);
+    if (m) wfCount.textContent = `${Math.max(0, +m[1] - 1)} of ${Math.max(0, +m[2] - 1)}`;
+  }
+  if (!document.querySelector('#workflowList .row[data-wf]') &&
+      !$('workflowList').querySelector('.empty')) {
+    $('workflowList').insertAdjacentHTML('beforeend',
+      '<p class="empty">No workflows match.</p>');
+  }
+  if ($('webhookUrl').textContent.includes(`/workflows/${wfId}/trigger`)) {
+    $('webhookSecretBox').hidden = true;
+    $('webhookUrl').textContent = '';
+    $('webhookSecret').textContent = '';
+  }
+  if (state.selectedWf === wfId) {
+    state.selectedWf = null;
+    state.selectedRun = null;
+    state.runs = [];
+    state.detailKey = null;
+    state.detailFocusIntent = null;
+    resetRunDepth();
+    setRunsTitle(null);
+    $('runList').innerHTML =
+      '<p class="empty">Select a workflow to see its runs.</p>';
+    state.runHtml = null;
+    state.runsLens = null;
+    $('runStatus').disabled = true;
+    $('detailCard').hidden = true;
+    $('runDetail').innerHTML = '';
+    $('secretsCard').hidden = true;
+    $('secretList').innerHTML = '';
+    $('secretError').textContent = '';
+    $('secretName').value = '';
+    $('secretValue').value = '';
+  }
+  if (state.deadWf === wfId) {
+    state.deadWf = '';
+    state.deadGroupKey = null;
+    resetDeadDepth();
+  }
+  if (state.metricsSelected === wfId) state.metricsSelected = null;
+}
+
 async function refreshWorkflows() {
   if (state.wfPressed) {
     state.wfPending = true;
@@ -332,6 +416,13 @@ async function refreshWorkflows() {
     }
   }
   state.workflows = all;
+  // Deleted in another tab: the full list no longer names the
+  // selection, so every surface lets go instead of naming a ghost.
+  if (state.selectedWf && !all.some((w) => w.id === state.selectedWf)) {
+    forgetWorkflow(state.selectedWf);
+    refreshDead(true).catch(() => {});
+    refreshMetrics().catch(() => {});
+  }
   // A rename (API-only today) must reach the Runs title too, or it
   // keeps the name the workflow had when it was selected.
   const selected = all.find((w) => w.id === state.selectedWf);
@@ -345,7 +436,7 @@ async function refreshWorkflows() {
   // tick. Focus inside the open dialog is the textarea, never a
   // Run button, so this cannot steal from the dialog.
   const active = document.activeElement;
-  const rowBtnCls = ['runBtn', 'pauseBtn', 'editBtn', 'dupBtn']
+  const rowBtnCls = ['runBtn', 'pauseBtn', 'editBtn', 'dupBtn', 'deleteBtn']
     .find((cls) => active?.classList?.contains(cls));
   const focusedBtn = rowBtnCls && el.contains(active)
     ? { cls: rowBtnCls, wf: active.dataset.wf }
@@ -392,13 +483,14 @@ async function refreshWorkflows() {
         ${state.selectedWf === w.id ? `<div class="wf-actions">
           <button class="ghost editBtn" data-wf="${esc(w.id)}">Edit</button>
           <button class="ghost dupBtn" data-wf="${esc(w.id)}">Duplicate</button>
+          <button class="ghost danger deleteBtn" data-wf="${esc(w.id)}">Delete</button>
         </div>` : ''}
       </div>`;
     })
     .join('');
   el.querySelectorAll('.row').forEach((row) => {
     row.addEventListener('click', (e) => {
-      if (e.target.closest('.runBtn, .pauseBtn, .editBtn, .dupBtn')) return;
+      if (e.target.closest('.runBtn, .pauseBtn, .editBtn, .dupBtn, .deleteBtn')) return;
       selectWorkflow(row.dataset.wf);
     });
   });
@@ -424,6 +516,12 @@ async function refreshWorkflows() {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       openDupDialog(btn.dataset.wf);
+    });
+  });
+  el.querySelectorAll('.deleteBtn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openDeleteDialog(btn.dataset.wf);
     });
   });
   restoreRunFocus();
@@ -682,7 +780,8 @@ async function rerunRun(runId, btn) {
   if (state.rerunning.has(runId) || state.rerunOpening !== null ||
       state.rerunDialog !== null || state.runDialog !== null ||
       state.runOpening !== null || state.dupDialog !== null ||
-      state.editDialog !== null || state.wfOpening !== null) return;
+      state.editDialog !== null || state.deleteDialog !== null ||
+      state.wfOpening !== null) return;
   captureActionFocus(runId);
   state.rerunOpening = runId;
   let run = null;
@@ -854,10 +953,11 @@ async function togglePause(wfId) {
   }
 }
 
-// Duplicate and edit (phase 4, items 29 and 30): the selected row
-// carries both actions, so the list stays one Run button per row.
-// Both dialogs prefill from a fresh list fetch, the re-run rule: the
-// editor shows what is stored now, not a tick-old row. A fresh
+// Duplicate, edit, and delete (phase 4, items 29 to 31): the
+// selected row carries all three actions, so the list stays one Run
+// button per row. The dialogs prefill from a fresh list fetch, the
+// re-run rule: the editor shows what is stored now, not a tick-old
+// row. A fresh
 // webhook secret (a webhook clone, or an edit that becomes webhook)
 // is shown inside the dialog with a Done button, because the
 // shown-once box in the New workflow card can sit below the fold.
@@ -865,7 +965,7 @@ function anyWfDialogOpen() {
   return state.runDialog !== null || state.runOpening !== null ||
     state.rerunDialog !== null || state.rerunOpening !== null ||
     state.dupDialog !== null || state.editDialog !== null ||
-    state.wfOpening !== null;
+    state.deleteDialog !== null || state.wfOpening !== null;
 }
 
 async function fetchWorkflowFresh(wfId) {
@@ -900,8 +1000,11 @@ async function openDupDialog(wfId) {
   }
   if (failed) return;
   if (!wf) {
+    forgetWorkflow(wfId);
     alert('workflow not found');
     refreshWorkflows().catch(() => {});
+    refreshDead(true).catch(() => {});
+    refreshMetrics().catch(() => {});
     return;
   }
   if (anyWfDialogOpen()) return;
@@ -1009,8 +1112,11 @@ async function openEditDialog(wfId) {
   }
   if (failed) return;
   if (!wf) {
+    forgetWorkflow(wfId);
     alert('workflow not found');
     refreshWorkflows().catch(() => {});
+    refreshDead(true).catch(() => {});
+    refreshMetrics().catch(() => {});
     return;
   }
   if (anyWfDialogOpen()) return;
@@ -1146,6 +1252,152 @@ async function editDialogClosed() {
   if (dialogFocusLost('editDialog')) landOnRowButton('editBtn', ctx.wfId);
 }
 
+// Delete (phase 4, item 31) is hard and total, so the confirm names
+// the exact workflow with the shared label rules and states the full
+// scope before anything happens. Cancel takes initial focus: the
+// destructive button should never be one stray Enter away. The
+// version shown here rides the request as expectedVersion, so a
+// workflow edited after this dialog opened conflicts instead of
+// being deleted under a stale name. An active run refusal stays
+// inline, where the operator can cancel and go deal with the run.
+async function openDeleteDialog(wfId) {
+  if (anyWfDialogOpen()) return;
+  state.wfOpening = wfId;
+  let wf = null;
+  let failed = false;
+  try {
+    const all = await api('/workflows');
+    state.wfSeq++;
+    state.workflows = all;
+    wf = all.find((w) => w.id === wfId) ?? null;
+  } catch (err) {
+    failed = true;
+    alert(err.message);
+  } finally {
+    state.wfOpening = null;
+  }
+  if (failed) return;
+  if (!wf) {
+    forgetWorkflow(wfId);
+    alert('workflow not found');
+    refreshWorkflows().catch(() => {});
+    refreshDead(true).catch(() => {});
+    refreshMetrics().catch(() => {});
+    return;
+  }
+  if (anyWfDialogOpen()) return;
+  const label = wfLabel(wf);
+  const ctx = { wfId, version: wf.version, submitting: false, deleted: null };
+  state.deleteDialog = ctx;
+  $('deleteTitle').textContent = 'Delete workflow';
+  $('deleteTitle').title = `Delete ${label}`;
+  $('deleteHint').innerHTML =
+    `Delete <strong class="delete-name">${esc(label)}</strong>? ` +
+    'Counting what goes with it...';
+  // Real counts, only what exists: warning about secrets a workflow
+  // never had is noise. A failed count falls back to the full scope
+  // wording rather than understating the delete.
+  Promise.all([
+    apiPage(`/workflows/${wfId}/runs?limit=1`)
+      .then((page) => Number(page.totalCount ?? 0)),
+    api(`/workflows/${wfId}/secrets`).then((rows) => rows.length),
+    apiPage(`/jobs?status=dead&workflowId=${wfId}&limit=1`)
+      .then((page) => Number(page.totalCount ?? 0)),
+  ]).then(([runs, secrets, dead]) => {
+    if (state.deleteDialog !== ctx) return;
+    if (!ctx.submitting) $('deleteConfirmBtn').disabled = false;
+    const parts = [];
+    if (runs > 0) parts.push(`${runs} run${runs === 1 ? '' : 's'}`);
+    if (secrets > 0) parts.push(`${secrets} secret${secrets === 1 ? '' : 's'}`);
+    if (dead > 0) parts.push(`${dead} dead letter${dead === 1 ? '' : 's'}`);
+    const single = parts.length === 1 &&
+      (runs === 1 || secrets === 1 || dead === 1);
+    const listed = parts.length === 2
+      ? `${parts[0]} and ${parts[1]}`
+      : parts.join(', ').replace(/, ([^,]*)$/, ', and $1');
+    const scope = parts.length === 0
+      ? 'It has no runs, secrets, or dead letters.'
+      : `Its ${listed} ${single ? 'is' : 'are'} deleted too.`;
+    $('deleteHint').innerHTML =
+      `Delete <strong class="delete-name">${esc(label)}</strong>? ` +
+      `${scope} This cannot be undone.`;
+  }).catch(() => {
+    if (state.deleteDialog !== ctx) return;
+    if (!ctx.submitting) $('deleteConfirmBtn').disabled = false;
+    $('deleteHint').innerHTML =
+      `Delete <strong class="delete-name">${esc(label)}</strong>? ` +
+      'Its runs, secrets, and dead letters are deleted too. This cannot be undone.';
+  });
+  $('deleteError').textContent = '';
+  $('deleteCancelBtn').disabled = false;
+  // Confirm waits for the counts: deleting before the scope is
+  // known defeats the dialog. It enables when counts settle, on
+  // success or on the full-scope fallback.
+  $('deleteConfirmBtn').disabled = true;
+  $('deleteDialog').showModal();
+  $('deleteCancelBtn').focus();
+}
+
+async function confirmDelete() {
+  const ctx = state.deleteDialog;
+  if (!ctx || ctx.submitting) return;
+  ctx.submitting = true;
+  $('deleteCancelBtn').disabled = true;
+  $('deleteConfirmBtn').disabled = true;
+  $('deleteError').textContent = '';
+  const qs = Number.isInteger(ctx.version)
+    ? `?expectedVersion=${ctx.version}` : '';
+  try {
+    ctx.deleted = await api(`/workflows/${ctx.wfId}${qs}`, { method: 'DELETE' });
+  } catch (err) {
+    if (err.status === 404) {
+      // Already gone (another tab, or our own delete whose response
+      // was lost): the goal state holds, so clean up like a success.
+      ctx.deleted = { alreadyGone: true };
+      $('deleteDialog').close();
+      return;
+    }
+    ctx.submitting = false;
+    $('deleteCancelBtn').disabled = false;
+    $('deleteConfirmBtn').disabled = false;
+    $('deleteError').textContent = err.message;
+    // A version conflict can only conflict again from here, so land
+    // on Cancel; an active-run refusal can succeed on retry.
+    if (err.message.includes('changed since')) $('deleteCancelBtn').focus();
+    else $('deleteConfirmBtn').focus();
+    return;
+  }
+  $('deleteDialog').close();
+}
+
+async function deleteDialogClosed() {
+  const ctx = state.deleteDialog;
+  state.deleteDialog = null;
+  if (!ctx) return;
+  // The native dialog restores focus to whatever held it before
+  // showModal, which after a row tap is the Runs title, not the
+  // Delete button. That counts as lost here: cancel hands focus
+  // back to Delete, a completed delete lands on search.
+  const focusLost = () => dialogFocusLost('deleteDialog') ||
+    document.activeElement === $('runsTitle');
+  if (!ctx.deleted) {
+    if (focusLost()) landOnRowButton('deleteBtn', ctx.wfId);
+    return;
+  }
+  // Every surface that named the workflow lets go at once, in this
+  // tick, not at the next 5s refresh, and local pruning happens
+  // before the refreshes so a failed fetch cannot resurrect it.
+  forgetWorkflow(ctx.wfId);
+  await Promise.all([
+    refreshWorkflows().catch(() => {}),
+    refreshDead(true).catch(() => {}),
+    refreshMetrics().catch(() => {}),
+  ]);
+  if (focusLost()) {
+    $('wfSearch').focus({ preventScroll: true });
+  }
+}
+
 // Manual Run opens the same input dialog as the re-run confirm
 // (phase 4, item 26), prefilled with the last hand-chosen input for
 // this workflow (item 27): retyping the same payload every run was
@@ -1161,13 +1413,22 @@ async function openRunDialog(wfId) {
   if (state.runDialog !== null || state.runOpening !== null ||
       state.rerunDialog !== null || state.rerunOpening !== null ||
       state.dupDialog !== null || state.editDialog !== null ||
-      state.wfOpening !== null) return;
+      state.deleteDialog !== null || state.wfOpening !== null) return;
   state.runOpening = wfId;
   let last = null;
   let loadError = null;
   try {
     last = await api(`/workflows/${wfId}/last-manual-input`);
   } catch (err) {
+    if (err.status === 404) {
+      state.runOpening = null;
+      forgetWorkflow(wfId);
+      alert('workflow not found');
+      refreshWorkflows().catch(() => {});
+      refreshDead(true).catch(() => {});
+      refreshMetrics().catch(() => {});
+      return;
+    }
     loadError = err.message;
   } finally {
     state.runOpening = null;
@@ -2055,7 +2316,7 @@ async function refreshDead(force = false, opts = {}) {
     const name = g.workflow_name
       ? wfLabel({ id: g.workflow_id, name: g.workflow_name })
       : 'No workflow';
-    return `<div class="row dead-group">
+    return `<div class="row dead-group" data-wf="${esc(g.workflow_id ?? '')}">
         <div class="dead-group-head">
           <div class="name"><span class="dead-group-name" title="${esc(name)}">${esc(name)}</span><span class="pill dead">${esc(g.count)}</span></div>
           <div class="dead-group-actions">
@@ -2067,7 +2328,7 @@ async function refreshDead(force = false, opts = {}) {
         <div class="sub">${g.min_attempts === g.max_attempts ? `${esc(g.min_attempts)} attempt${g.min_attempts === 1 ? '' : 's'}${g.count === 1 ? '' : ' each'}` : `${esc(g.min_attempts)} to ${esc(g.max_attempts)} attempts`} &middot; ${esc(fmtRange(g.oldest_at, g.newest_at))}</div>
       </div>` +
       (expanded
-        ? `<div class="dead-group-jobs">` +
+        ? `<div class="dead-group-jobs" data-wf="${esc(g.workflow_id ?? '')}">` +
           groupJobs.slice(0, state.deadGroupJobDepth)
             .map((j) => deadJobRowHtml(j, deadWf, true)).join('') +
           (groupJobs.length > state.deadGroupJobDepth
@@ -2755,7 +3016,7 @@ window.addEventListener('pageshow', () => {
     if (e.target.closest('.row')) state.wfPressed = true;
   });
   el.addEventListener('keydown', (e) => {
-    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn, .pauseBtn, .editBtn, .dupBtn')) {
+    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn, .pauseBtn, .editBtn, .dupBtn, .deleteBtn')) {
       state.wfPressed = true;
     }
   });
@@ -2808,6 +3069,12 @@ $('editDialog').addEventListener('cancel', (e) => {
   if (state.editDialog?.submitting) e.preventDefault();
 });
 $('editDialog').addEventListener('close', editDialogClosed);
+$('deleteConfirmBtn').addEventListener('click', confirmDelete);
+$('deleteCancelBtn').addEventListener('click', () => $('deleteDialog').close());
+$('deleteDialog').addEventListener('cancel', (e) => {
+  if (state.deleteDialog?.submitting) e.preventDefault();
+});
+$('deleteDialog').addEventListener('close', deleteDialogClosed);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
 
 async function tick() {

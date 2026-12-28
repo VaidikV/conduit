@@ -111,6 +111,13 @@
   button:disabled { opacity: 0.5; cursor: default; }
   button.ghost { background: #fff; color: var(--accent); border: 1px solid var(--border); }
   button.ghost.danger { color: var(--red); background: #fde8e9; border-color: #f3c2c6; }
+  /* One subtle focus ring, keyboard only: a tap must not leave a
+     thick browser-default outline that reads as an error state. */
+  button:focus:not(:focus-visible) { outline: none; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  /* The destructive confirm is solid, never pale enough to read as
+     disabled; the row Delete stays subtle. */
+  #deleteConfirmBtn { background: var(--red); color: #fff; border-color: var(--red); }
   .pill {
     font-size: 12px;
     font-weight: 600;
@@ -391,11 +398,12 @@
   dialog.input-dialog textarea:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: transparent; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
   .dialog-error:empty { display: none; }
-  /* Selected-row actions (duplicate, edit): only the selected
+  /* Selected-row actions (edit, duplicate, delete): only the selected
      workflow carries them, so the list stays one Run button per row
      and the actions sit under the name they act on. */
   .row.wf-row { flex-wrap: wrap; }
-  .wf-actions { display: flex; gap: 8px; flex-basis: 100%; }
+  .wf-actions { display: flex; flex-wrap: wrap; gap: 8px; flex-basis: 100%; }
+  .delete-name { overflow-wrap: anywhere; }
   dialog.input-dialog input { margin-bottom: 8px; }
   dialog.input-dialog input:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: transparent; }
   /* JSON does not wrap: a wrapped URL breaks the indentation the
@@ -597,6 +605,15 @@
     <div class="dialog-actions">
       <button id="editDoneBtn">Done</button>
     </div>
+  </div>
+</dialog>
+<dialog id="deleteDialog" class="input-dialog" aria-labelledby="deleteTitle" aria-describedby="deleteHint">
+  <h2 id="deleteTitle">Delete workflow</h2>
+  <p class="hint" id="deleteHint"></p>
+  <p class="error dialog-error" id="deleteError" role="alert"></p>
+  <div class="dialog-actions">
+    <button class="ghost" id="deleteCancelBtn">Cancel</button>
+    <button class="ghost danger" id="deleteConfirmBtn">Delete</button>
   </div>
 </dialog>
 <script src="/app.js"></script>

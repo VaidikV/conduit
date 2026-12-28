@@ -99,6 +99,7 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `POST /workflows` | Create a workflow (definition is validated) |
 | `POST /workflows/:id/duplicate` | Clone the definition under a new id (optional `{"name": ...}`, default "<name>-copy" uniquified; webhook clones get a fresh secret shown once, named secrets and history do not copy, cron clones start paused) |
 | `PATCH /workflows/:id` | Update name, definition, webhook secret, or `schedulePaused` (definition is validated; a stored secret is never returned, only a newly set one; pausing stops cron ticks, resuming skips missed ones) |
+| `DELETE /workflows/:id` | Delete the workflow with its runs, secrets, jobs, and dead letters (409 while a run is active; optional `?expectedVersion=` conflicts if it changed since it was loaded) |
 | `POST /workflows/:id/run` | Start a manual run, returns `runId` (the JSON body is the run input, whole; no body is `{}`; unknown query parameters and non-JSON bodies are a 400) |
 | `GET /workflows/:id/last-manual-input` | The newest hand-started run's input, what the Run dialog prefills (`found` is explicit, null is a real input; cron and webhook inputs never count) |
 | `POST /workflows/:id/trigger` | Start a webhook-triggered run (bearer secret or HMAC signature, deduped by event id) |
