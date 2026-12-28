@@ -97,8 +97,9 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `GET /health` | API and database status |
 | `GET /workflows` | List workflows (`?search=` substring on the name, case-insensitive and literal; `?trigger=manual\|cron\|webhook` narrows by trigger; unknown parameters are a 400) |
 | `POST /workflows` | Create a workflow (definition is validated) |
-| `PATCH /workflows/:id` | Update name, definition, or webhook secret (definition is validated; a stored secret is never returned, only a newly set one) |
+| `PATCH /workflows/:id` | Update name, definition, webhook secret, or `schedulePaused` (definition is validated; a stored secret is never returned, only a newly set one; pausing stops cron ticks, resuming skips missed ones) |
 | `POST /workflows/:id/run` | Start a manual run, returns `runId` (the JSON body is the run input, whole; no body is `{}`; unknown query parameters and non-JSON bodies are a 400) |
+| `GET /workflows/:id/last-manual-input` | The newest hand-started run's input, what the Run dialog prefills (`found` is explicit, null is a real input; cron and webhook inputs never count) |
 | `POST /workflows/:id/trigger` | Start a webhook-triggered run (bearer secret or HMAC signature, deduped by event id) |
 | `GET /workflows/:id/runs` | Recent runs for a workflow, newest first, with `duration_ms` (`?status=running\|succeeded\|failed\|cancelled` narrows before the page, so older failures stay reachable; `?limit=` 1 to 500, default 20, and `?cursor=` from the `X-Next-Cursor` response header page through the whole history; unknown parameters are a 400) |
 | `GET /runs/:id` | Run, with its input and `rerun_of`, plus its step executions |

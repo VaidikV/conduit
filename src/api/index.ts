@@ -4,6 +4,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pool from '../lib/db.js';
+import { nextCronDate } from '../lib/cron.js';
 import {
   JOB_GROUP_JOINS,
   deadGroupKeySql,
@@ -263,7 +264,7 @@ app.get('/workflows', handle(async (req, res) => {
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const { rows } = await pool.query(
-    `SELECT id, name, definition, next_run_at FROM workflows ${where}
+    `SELECT id, name, definition, next_run_at, schedule_paused FROM workflows ${where}
      ORDER BY name, id`,
     params,
   );
@@ -276,9 +277,13 @@ app.post('/workflows', handle(async (req, res) => {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
-  const { name, definition, webhookSecret } = req.body ?? {};
+  const { name, definition, webhookSecret, schedulePaused } = req.body ?? {};
   if (typeof name !== 'string' || name.trim().length === 0) {
     res.status(400).json({ error: 'name is required' });
+    return;
+  }
+  if (schedulePaused !== undefined && typeof schedulePaused !== 'boolean') {
+    res.status(400).json({ error: 'schedulePaused must be a boolean' });
     return;
   }
   try {
@@ -291,6 +296,10 @@ app.post('/workflows', handle(async (req, res) => {
   // may supply one, or one is generated. It is returned once, here, and
   // never in list responses.
   const isWebhook = (definition as { trigger?: { type?: string } })?.trigger?.type === 'webhook';
+  if (schedulePaused && (definition as { trigger?: { type?: string } })?.trigger?.type !== 'cron') {
+    res.status(400).json({ error: 'schedulePaused only applies to cron-triggered workflows' });
+    return;
+  }
   let secret: string | null = null;
   if (isWebhook) {
     if (webhookSecret !== undefined) {
@@ -304,16 +313,17 @@ app.post('/workflows', handle(async (req, res) => {
     }
   }
   const { rows } = await pool.query(
-    `INSERT INTO workflows (name, definition, webhook_secret) VALUES ($1, $2, $3)
-     RETURNING id, name, definition, webhook_secret`,
-    [name, JSON.stringify(definition), secret],
+    `INSERT INTO workflows (name, definition, webhook_secret, schedule_paused)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, name, definition, webhook_secret, schedule_paused`,
+    [name, JSON.stringify(definition), secret, schedulePaused === true],
   );
   const wf = rows[0] as Record<string, unknown>;
   // The secret is shown once, at creation. GET /workflows never returns it.
   res.status(201).json(
     secret !== null
-      ? { id: wf.id, name: wf.name, definition: wf.definition, webhook_secret: secret }
-      : { id: wf.id, name: wf.name, definition: wf.definition },
+      ? { id: wf.id, name: wf.name, definition: wf.definition, schedule_paused: wf.schedule_paused, webhook_secret: secret }
+      : { id: wf.id, name: wf.name, definition: wf.definition, schedule_paused: wf.schedule_paused },
   );
 }));
 
@@ -331,18 +341,25 @@ app.post('/workflows', handle(async (req, res) => {
 // trigger clears the stored secret; changing to one keeps the existing
 // secret, or generates one (returned once, like creation) when there is
 // none. A stored secret is never returned, only a newly set one.
+// schedulePaused (phase 4, item 28) pauses the cron schedule without
+// touching the definition: the scheduler claim itself checks the flag,
+// so no tick is claimed after the pause commits. Resuming sets
+// next_run_at to the next occurrence from now, so missed ticks never
+// backfill and resume itself fires nothing. Manual
+// runs and webhook deliveries ignore the flag.
 app.patch('/workflows/:id', handle(async (req, res) => {
   const unknown = unknownQueryParam(req, []);
   if (unknown !== null) {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
-  const { name, definition, webhookSecret } = req.body ?? {};
+  const { name, definition, webhookSecret, schedulePaused } = req.body ?? {};
   const hasName = name !== undefined;
   const hasDefinition = definition !== undefined;
   const hasSecret = webhookSecret !== undefined;
-  if (!hasName && !hasDefinition && !hasSecret) {
-    res.status(400).json({ error: 'nothing to update: pass name, definition, or webhookSecret' });
+  const hasPaused = schedulePaused !== undefined;
+  if (!hasName && !hasDefinition && !hasSecret && !hasPaused) {
+    res.status(400).json({ error: 'nothing to update: pass name, definition, webhookSecret, or schedulePaused' });
     return;
   }
   if (hasName && (typeof name !== 'string' || name.trim().length === 0)) {
@@ -366,60 +383,105 @@ app.patch('/workflows/:id', handle(async (req, res) => {
     res.status(400).json({ error: 'webhookSecret must be a non-empty string of at most 255 characters' });
     return;
   }
-  const { rows } = await pool.query(
-    'SELECT id, name, definition, webhook_secret FROM workflows WHERE id = $1',
-    [req.params.id],
-  );
-  if (rows.length === 0) {
-    res.status(404).json({ error: 'workflow not found' });
+  if (hasPaused && typeof schedulePaused !== 'boolean') {
+    res.status(400).json({ error: 'schedulePaused must be a boolean' });
     return;
   }
-  const wf = rows[0] as Record<string, unknown>;
-  const newDefinition = (hasDefinition ? definition : wf.definition) as {
-    trigger?: { type?: string };
-  };
-  const newTrigger = newDefinition.trigger?.type;
-  const oldTrigger = (wf.definition as { trigger?: { type?: string } }).trigger?.type;
-  if (hasSecret && newTrigger !== 'webhook') {
-    res.status(400).json({ error: 'webhookSecret only applies to webhook-triggered workflows' });
-    return;
-  }
-  let secret: string | null = wf.webhook_secret as string | null;
-  let secretIsNew = false;
-  if (newTrigger === 'webhook') {
-    if (hasSecret) {
-      secret = webhookSecret as string;
-      secretIsNew = true;
-    } else if (secret === null) {
-      secret = randomBytes(32).toString('hex');
-      secretIsNew = true;
+  // Read-compute-write under the row lock: two overlapping PATCHes
+  // (a Pause tap racing a rename in another tab) must serialize, or
+  // the second writer rewrites name, definition, secret, and pause
+  // from its stale read and silently undoes the first.
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT id, name, definition, webhook_secret, schedule_paused FROM workflows WHERE id = $1 FOR UPDATE',
+      [req.params.id],
+    );
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'workflow not found' });
+      return;
     }
-  } else if (oldTrigger === 'webhook') {
-    secret = null;
+    const wf = rows[0] as Record<string, unknown>;
+    const newDefinition = (hasDefinition ? definition : wf.definition) as {
+      trigger?: { type?: string; cron?: string; timezone?: string };
+    };
+    const newTrigger = newDefinition.trigger?.type;
+    const oldTrigger = (wf.definition as { trigger?: { type?: string } }).trigger?.type;
+    if (hasPaused && schedulePaused && newTrigger !== 'cron') {
+      await client.query('ROLLBACK');
+      res.status(400).json({ error: 'schedulePaused only applies to cron-triggered workflows' });
+      return;
+    }
+    if (hasSecret && newTrigger !== 'webhook') {
+      await client.query('ROLLBACK');
+      res.status(400).json({ error: 'webhookSecret only applies to webhook-triggered workflows' });
+      return;
+    }
+    let secret: string | null = wf.webhook_secret as string | null;
+    let secretIsNew = false;
+    if (newTrigger === 'webhook') {
+      if (hasSecret) {
+        secret = webhookSecret;
+        secretIsNew = true;
+      } else if (secret === null) {
+        secret = randomBytes(32).toString('hex');
+        secretIsNew = true;
+      }
+    } else if (oldTrigger === 'webhook') {
+      secret = null;
+    }
+    const wasPaused = wf.schedule_paused === true;
+    const paused =
+      newTrigger !== 'cron' ? false : hasPaused ? schedulePaused : wasPaused;
+    const resumed = wasPaused && !paused && newTrigger === 'cron';
+    let resumeNext: Date | null = null;
+    if (resumed && typeof newDefinition.trigger?.cron === 'string') {
+      try {
+        resumeNext = nextCronDate(
+          newDefinition.trigger.cron,
+          newDefinition.trigger.timezone,
+        );
+      } catch {
+        resumeNext = null;
+      }
+    }
+    const { rows: urows } = await client.query(
+      `UPDATE workflows
+       SET name = $2,
+           definition = $3,
+           webhook_secret = $4,
+           schedule_paused = $6,
+           next_run_at = CASE
+             WHEN $7 THEN $8::timestamptz
+             WHEN $5 THEN NULL
+             ELSE next_run_at END,
+           updated_at = now()
+       WHERE id = $1
+       RETURNING id, name, definition, next_run_at, schedule_paused`,
+      [
+        req.params.id,
+        hasName ? name : wf.name,
+        JSON.stringify(newDefinition),
+        secret,
+        hasDefinition,
+        paused,
+        resumed,
+        resumeNext,
+      ],
+    );
+    await client.query('COMMIT');
+    const updated = urows[0] as Record<string, unknown>;
+    res.json(
+      secretIsNew ? { ...updated, webhook_secret: secret } : updated,
+    );
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
-  const { rows: urows } = await pool.query(
-    `UPDATE workflows
-     SET name = $2,
-         definition = $3,
-         webhook_secret = $4,
-         next_run_at = CASE WHEN $5 THEN NULL ELSE next_run_at END,
-         updated_at = now()
-     WHERE id = $1
-     RETURNING id, name, definition, next_run_at`,
-    [
-      req.params.id,
-      hasName ? name : wf.name,
-      JSON.stringify(newDefinition),
-      secret,
-      hasDefinition,
-    ],
-  );
-  const updated = urows[0] as Record<string, unknown>;
-  res.json(
-    secretIsNew
-      ? { ...updated, webhook_secret: secret }
-      : updated,
-  );
 }));
 
 // Manual run (phase 4, item 26): the request body is the run input,
@@ -460,6 +522,49 @@ app.post('/workflows/:id/run', handle(async (req, res) => {
     input: req.body,
   });
   res.status(202).json({ runId, jobId, workflowId: req.params.id });
+}));
+
+// Last manual input (phase 4, item 27): what the Run dialog prefills.
+// Server-side from the newest hand-started run, manual or re-run, so
+// the prefill follows the workflow across browsers and devices and a
+// re-run with an edited input counts, because that edit was the last
+// input a person chose by hand. Cron and webhook inputs never prefill:
+// nobody typed those. found is explicit because null is a real input
+// a person can choose, and it must not read as "nothing yet".
+app.get('/workflows/:id/last-manual-input', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
+  const { rows } = await pool.query(
+    `SELECT r.id AS run_id, r.input, r.trigger, r.started_at
+     FROM workflows w
+     LEFT JOIN LATERAL (
+       SELECT id, input, trigger, started_at FROM workflow_runs
+       WHERE workflow_id = w.id AND trigger IN ('manual', 'rerun')
+       ORDER BY started_at DESC, id DESC
+       LIMIT 1
+     ) r ON true
+     WHERE w.id = $1`,
+    [req.params.id],
+  );
+  if (rows.length === 0) {
+    res.status(404).json({ error: 'workflow not found' });
+    return;
+  }
+  const row = rows[0] as Record<string, unknown>;
+  if (row.run_id === null) {
+    res.json({ found: false });
+    return;
+  }
+  res.json({
+    found: true,
+    input: row.input,
+    runId: row.run_id,
+    trigger: row.trigger,
+    startedAt: row.started_at,
+  });
 }));
 
 // Webhook trigger: the outside world starts a run. Authenticates either

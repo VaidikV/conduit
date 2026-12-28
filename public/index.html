@@ -519,7 +519,7 @@
 </main>
 <dialog id="runDialog" class="input-dialog" aria-labelledby="runTitle">
   <h2 id="runTitle">Run</h2>
-  <p class="hint">Steps read this as <span class="mono">{{ input.field }}</span>. Leave <span class="mono">{}</span> for no input.</p>
+  <p class="hint" id="runHint">Steps read this as <span class="mono">{{ input.field }}</span>. Leave <span class="mono">{}</span> for no input.</p>
   <label for="runInput">Input (JSON)</label>
   <textarea id="runInput" spellcheck="false"></textarea>
   <p class="error dialog-error" id="runError" role="alert"></p>

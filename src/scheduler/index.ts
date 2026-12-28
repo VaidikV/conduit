@@ -28,6 +28,12 @@ interface CronWorkflow {
  * itself is the concurrency control, and a losing scheduler just rolls back
  * one cheap UPDATE.
  *
+ * A paused schedule (phase 4, item 28) is excluded from the candidate
+ * SELECT and, decisively, from the claim UPDATE itself: a pause that
+ * commits between the two still wins, because the claim re-checks the
+ * flag under the row lock. Resuming sets next_run_at to the next
+ * occurrence from now, so resume itself fires nothing.
+ *
  * Catch-up policy: missed ticks do not backfill. If the scheduler was down
  * for hours, the next sweep schedules ONE run and advances next_run_at to
  * the next cron occurrence from now.
@@ -59,7 +65,8 @@ export async function tryScheduleTick(wf: CronWorkflow): Promise<boolean> {
     await client.query('BEGIN');
     const claimed = await client.query(
       `UPDATE workflows SET next_run_at = $2, updated_at = now()
-       WHERE id = $1 AND (next_run_at IS NULL OR next_run_at <= now())
+       WHERE id = $1 AND NOT schedule_paused
+         AND (next_run_at IS NULL OR next_run_at <= now())
        RETURNING id`,
       [wf.id, next],
     );
@@ -93,6 +100,7 @@ async function tick(): Promise<void> {
   const { rows } = await pool.query(
     `SELECT id, name, definition, next_run_at FROM workflows
      WHERE definition->'trigger'->>'type' = 'cron'
+       AND NOT schedule_paused
        AND (next_run_at IS NULL OR next_run_at <= now())`,
   );
   for (const wf of rows as CronWorkflow[]) {

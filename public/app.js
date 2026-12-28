@@ -147,7 +147,7 @@ const state = {
   // the confirm request is in flight, and the created run, so the
   // close handler can land focus deterministically even though the
   // tick rebuilds the workflow list meanwhile.
-  runDialog: null,
+  runDialog: null, runOpening: null, pausing: new Set(),
   // A press down on a workflow row or Run button defers the tick
   // rebuild until release, the run list rule: rebuilding under a
   // finger or a held Space key destroys the pressed element before
@@ -337,11 +337,15 @@ async function refreshWorkflows() {
   // tick. Focus inside the open dialog is the textarea, never a
   // Run button, so this cannot steal from the dialog.
   const active = document.activeElement;
-  const focusedRunWf = active?.classList?.contains('runBtn') &&
-    el.contains(active) ? active.dataset.wf : null;
+  const focusedBtn = (active?.classList?.contains('runBtn') ||
+    active?.classList?.contains('pauseBtn')) && el.contains(active)
+    ? { cls: active.classList.contains('runBtn') ? 'runBtn' : 'pauseBtn',
+        wf: active.dataset.wf }
+    : null;
   const restoreRunFocus = () => {
-    if (focusedRunWf === null) return;
-    const target = el.querySelector(`.runBtn[data-wf="${focusedRunWf}"]`);
+    if (focusedBtn === null) return;
+    const target = el.querySelector(
+      `.${focusedBtn.cls}[data-wf="${focusedBtn.wf}"]`);
     if (target && !target.disabled) target.focus({ preventScroll: true });
     else $('wfSearch').focus({ preventScroll: true });
   };
@@ -369,18 +373,20 @@ async function refreshWorkflows() {
           : type === 'webhook'
             ? 'webhook'
             : 'manual';
+      const paused = type === 'cron' && w.schedule_paused === true;
       return `<div class="row ${state.selectedWf === w.id ? 'selected' : ''}" data-wf="${esc(w.id)}">
         <div class="grow">
           <div class="name" title="${esc(w.name)}">${esc(w.name)}</div>
-          <div class="sub">${label}${w.next_run_at ? ' <span class="keep">next ' + fmtTime(w.next_run_at, typeof trigger?.timezone === 'string' ? trigger.timezone : undefined) + '</span>' : ''}</div>
+          <div class="sub">${label}${paused ? ' <span class="keep">paused</span>' : w.next_run_at ? ' <span class="keep">next ' + fmtTime(w.next_run_at, typeof trigger?.timezone === 'string' ? trigger.timezone : undefined) + '</span>' : ''}</div>
         </div>
+        ${type === 'cron' ? `<button class="ghost pauseBtn" data-wf="${esc(w.id)}"${state.pausing.has(w.id) ? ' disabled' : ''}>${paused ? 'Resume' : 'Pause'}</button>` : ''}
         <button class="runBtn" data-wf="${esc(w.id)}">Run</button>
       </div>`;
     })
     .join('');
   el.querySelectorAll('.row').forEach((row) => {
     row.addEventListener('click', (e) => {
-      if (e.target.closest('.runBtn')) return;
+      if (e.target.closest('.runBtn, .pauseBtn')) return;
       selectWorkflow(row.dataset.wf);
     });
   });
@@ -388,6 +394,12 @@ async function refreshWorkflows() {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       openRunDialog(btn.dataset.wf);
+    });
+  });
+  el.querySelectorAll('.pauseBtn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePause(btn.dataset.wf);
     });
   });
   restoreRunFocus();
@@ -644,7 +656,8 @@ function editedInputError(value) {
 // that cannot start; the server still has the final say at confirm.
 async function rerunRun(runId, btn) {
   if (state.rerunning.has(runId) || state.rerunOpening !== null ||
-      state.rerunDialog !== null || state.runDialog !== null) return;
+      state.rerunDialog !== null || state.runDialog !== null ||
+      state.runOpening !== null) return;
   captureActionFocus(runId);
   state.rerunOpening = runId;
   let run = null;
@@ -783,17 +796,64 @@ async function rerunDialogClosed() {
   await selectRun(ctx.created.runId).catch(() => {});
 }
 
+// Pause or resume a cron schedule (phase 4, item 28). The flag lives
+// on the workflow, the scheduler claim checks it, and the row reads
+// paused instead of a next time that will not fire. The in-flight
+// guard lives in state because the tick rebuilds the row mid-request
+// and would hand back a fresh enabled button.
+async function togglePause(wfId) {
+  if (state.pausing.has(wfId)) return;
+  const wf = state.workflows.find((w) => w.id === wfId);
+  if (!wf) return;
+  state.pausing.add(wfId);
+  const btn = document.querySelector(
+    `#workflowList .pauseBtn[data-wf="${wfId}"]`);
+  if (btn) btn.disabled = true;
+  try {
+    const updated = await api(`/workflows/${wfId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ schedulePaused: wf.schedule_paused !== true }),
+    });
+    wf.schedule_paused = updated.schedule_paused;
+    wf.next_run_at = updated.next_run_at;
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    state.pausing.delete(wfId);
+    await refreshWorkflows().catch(() => {});
+    if (!document.activeElement || document.activeElement === document.body) {
+      const target = document.querySelector(
+        `#workflowList .pauseBtn[data-wf="${wfId}"]`);
+      if (target && !target.disabled) target.focus({ preventScroll: true });
+    }
+  }
+}
+
 // Manual Run opens the same input dialog as the re-run confirm
-// (phase 4, item 26), prefilled with an empty object: the Run button
-// used to send {} unconditionally, so a workflow reading
-// {{ input.field }} could not be exercised from the UI at all. The
-// title names the workflow with the shared label rules, capped at
-// two lines with the short id on its own line for same-named
+// (phase 4, item 26), prefilled with the last hand-chosen input for
+// this workflow (item 27): retyping the same payload every run was
+// the friction the dialog left behind. The prefill is fetched fresh
+// from the server, so it follows the workflow across browsers, and a
+// failed fetch still opens the dialog on an empty object with the
+// failure named, never silently pretending there was no last input.
+// The title names the workflow with the shared label rules, capped
+// at two lines with the short id on its own line for same-named
 // workflows, so the operator can tell which workflow is about to
 // run without a long name stacking the dialog tall.
-function openRunDialog(wfId) {
-  if (state.runDialog !== null || state.rerunDialog !== null ||
-      state.rerunOpening !== null) return;
+async function openRunDialog(wfId) {
+  if (state.runDialog !== null || state.runOpening !== null ||
+      state.rerunDialog !== null || state.rerunOpening !== null) return;
+  state.runOpening = wfId;
+  let last = null;
+  let loadError = null;
+  try {
+    last = await api(`/workflows/${wfId}/last-manual-input`);
+  } catch (err) {
+    loadError = err.message;
+  } finally {
+    state.runOpening = null;
+  }
+  if (state.runDialog !== null || state.rerunDialog !== null) return;
   const wf = state.workflows.find((w) => w.id === wfId);
   const label = wf ? wfLabel(wf) : wfId;
   const title = $('runTitle');
@@ -804,16 +864,31 @@ function openRunDialog(wfId) {
     `<span class="runs-title-text">Run ${esc(wf ? wf.name : label)}</span>` +
     (dup ? ` <span class="runs-title-id">${esc(label.slice(wf.name.length).trim())}</span>` : '');
   state.runDialog = { wfId, submitting: false, created: null };
-  $('runInput').value = '{}';
+  const found = last !== null && last.found === true &&
+    Object.prototype.hasOwnProperty.call(last, 'input');
+  $('runInput').value = found
+    ? JSON.stringify(last.input, null, 2)
+    : '{}';
+  $('runHint').innerHTML = found
+    ? 'Prefilled with your last manual input. Edit it, or replace it whole.'
+    : 'Steps read this as <span class="mono">{{ input.field }}</span>. Leave <span class="mono">{}</span> for no input.';
   $('runInput').disabled = false;
-  $('runError').textContent = '';
+  $('runError').textContent = loadError === null
+    ? ''
+    : `Could not load your last input (${loadError}). Starting from {}.`;
   $('runCancelBtn').disabled = false;
   $('runConfirmBtn').disabled = false;
   $('runDialog').showModal();
   $('runInput').focus();
-  // Cursor inside the braces: typing a field is the next move, and
-  // the empty object stays valid until the operator changes it.
-  $('runInput').setSelectionRange(1, 1);
+  if ($('runInput').value === '{}') {
+    // Cursor inside the braces: typing a field is the next move, and
+    // the empty object stays valid until the operator changes it.
+    $('runInput').setSelectionRange(1, 1);
+  } else {
+    // Read the prefill from the top, the re-run rule.
+    $('runInput').setSelectionRange(0, 0);
+    $('runInput').scrollTop = 0;
+  }
 }
 
 // Confirm stays in the dialog while the request is in flight, the
@@ -2361,7 +2436,7 @@ window.addEventListener('pageshow', () => {
     if (e.target.closest('.row')) state.wfPressed = true;
   });
   el.addEventListener('keydown', (e) => {
-    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn')) {
+    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn, .pauseBtn')) {
       state.wfPressed = true;
     }
   });
