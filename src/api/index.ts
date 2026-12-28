@@ -3,7 +3,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import pool from '../lib/db.js';
+import pool, { retryOnDeadlock } from '../lib/db.js';
 import { nextCronDate } from '../lib/cron.js';
 import {
   JOB_GROUP_JOINS,
@@ -16,6 +16,7 @@ import {
   rerunRun,
   scheduleRun,
   triggerWorkflow,
+  WorkflowNotFoundError,
   runInputError,
   validateDefinition,
 } from '../lib/executor.js';
@@ -604,7 +605,7 @@ app.post('/workflows/:id/duplicate', handle(async (req, res) => {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      'SELECT name, definition FROM workflows WHERE id = $1',
+      'SELECT name, definition FROM workflows WHERE id = $1 FOR SHARE',
       [req.params.id],
     );
     if (rows.length === 0) {
@@ -652,6 +653,199 @@ app.post('/workflows/:id/duplicate', handle(async (req, res) => {
   }
 }));
 
+// Delete a workflow (phase 4, item 31): the lifecycle create,
+// duplicate, and edit left behind. Delete is hard and total: the
+// workflow, its run history, step receipts, run events, named
+// secrets, webhook deliveries, parallel joins, and every job tied to
+// its runs, dead letters included, go in one transaction. Keeping
+// orphan history would leave metrics and dead letters naming a
+// workflow that no longer exists, and a soft delete would make every
+// list, trigger, and scheduler query carry a hidden-row rule forever.
+//
+// The one refusal is active work. A running run (queued, waiting, or
+// executing: the status covers all three) or a queued, claimed, or
+// running job tied to a finished run gets a 409, because deleting
+// under a worker cannot recall an in-flight HTTP call and would turn
+// its next ledger write into a foreign-key failure. Cancel the run
+// or let it finish, then delete. The workflow row lock is the
+// serialization point: starts hold it shared in scheduleRun, edits
+// and scheduler claims take it exclusively, so delete either sees
+// the work those actions created or commits first and they answer
+// not found. Run rows lock next, then job rows. A replay racing
+// delete does not take the workflow lock, so either it revives the
+// run first and delete refuses it as active, or delete commits
+// first and the replay finds its job gone. Lock order against
+// replay and the
+// reaper can deadlock, so the transaction retries like cancel does.
+//
+// expectedVersion is the edit dialog rule (ADR-038) for a destructive
+// action: the UI sends the version it showed in the confirm, and a
+// workflow edited after the dialog opened conflicts instead of
+// being deleted under a stale name. It is optional for API callers.
+app.delete('/workflows/:id', handle(async (req, res) => {
+  const bodyError = noBodyError(req, ['expectedVersion']);
+  if (bodyError) {
+    res.status(400).json({
+      error: bodyError === 'this endpoint takes no body'
+        ? 'delete takes no body; use the expectedVersion query parameter'
+        : bodyError,
+    });
+    return;
+  }
+  let expectedVersion: number | null = null;
+  if (req.query.expectedVersion !== undefined) {
+    const raw = req.query.expectedVersion;
+    if (typeof raw !== 'string' || !/^[1-9][0-9]*$/.test(raw) ||
+        Number(raw) > 2147483647) {
+      res.status(400).json({ error: 'expectedVersion must be a positive integer' });
+      return;
+    }
+    expectedVersion = Number(raw);
+  }
+  type DeleteResult =
+    | { status: 404 }
+    | { status: 409; error: string; activeRuns?: number; activeJobs?: number }
+    | {
+        status: 200;
+        id: string;
+        name: string;
+        deletedRuns: number;
+        deletedJobs: number;
+        deletedDeadJobs: number;
+        deletedSecrets: number;
+      };
+  const result = await retryOnDeadlock(async (): Promise<DeleteResult> => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        'SELECT id, name, version FROM workflows WHERE id = $1 FOR UPDATE',
+        [req.params.id],
+      );
+      if (rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { status: 404 };
+      }
+      const wf = rows[0] as { id: string; name: string; version: number };
+      if (expectedVersion !== null && wf.version !== expectedVersion) {
+        await client.query('ROLLBACK');
+        return {
+          status: 409,
+          error: 'workflow changed since it was loaded, cancel and reopen to see the latest',
+        };
+      }
+      // Lock and count in aggregate: a long history should not haul
+      // every run and job id into memory just to delete it. The locks
+      // are the point, the counts are the receipt.
+      const { rows: runRows } = await client.query(
+        `WITH locked AS (
+           SELECT status FROM workflow_runs
+           WHERE workflow_id = $1 ORDER BY id FOR UPDATE
+         )
+         SELECT count(*) AS total,
+                count(*) FILTER (WHERE status = 'running') AS active
+         FROM locked`,
+        [wf.id],
+      );
+      const deletedRuns = Number(runRows[0].total);
+      const activeRuns = Number(runRows[0].active);
+      if (activeRuns > 0) {
+        await client.query('ROLLBACK');
+        return {
+          status: 409,
+          error: 'workflow has an active run, cancel it or let it finish before deleting',
+          activeRuns,
+        };
+      }
+      const { rows: jobRows } = await client.query(
+        `WITH locked AS (
+           SELECT status FROM jobs
+           WHERE lower(payload->>'runId') IN (
+             SELECT id::text FROM workflow_runs WHERE workflow_id = $1
+           )
+           ORDER BY id FOR UPDATE
+         )
+         SELECT count(*) AS total,
+                count(*) FILTER (WHERE status = 'dead') AS dead,
+                count(*) FILTER (
+                  WHERE status IN ('queued', 'claimed', 'running')
+                ) AS active
+         FROM locked`,
+        [wf.id],
+      );
+      const deletedJobs = Number(jobRows[0].total);
+      const deletedDeadJobs = Number(jobRows[0].dead);
+      const activeJobs = Number(jobRows[0].active);
+      if (activeJobs > 0) {
+        await client.query('ROLLBACK');
+        return {
+          status: 409,
+          error: 'workflow has an active job, wait for it to finish or be reaped before deleting',
+          activeJobs,
+        };
+      }
+      const { rows: secretRows } = await client.query(
+        'SELECT count(*) AS n FROM secrets WHERE workflow_id = $1',
+        [wf.id],
+      );
+      await client.query(
+        `DELETE FROM jobs
+         WHERE lower(payload->>'runId') IN (
+           SELECT id::text FROM workflow_runs WHERE workflow_id = $1
+         )`,
+        [wf.id],
+      );
+      // Migration 023 makes these cascades; deleting explicitly
+      // states the full scope in one place and covers rows tied to
+      // this workflow by either key.
+      await client.query('DELETE FROM webhook_deliveries WHERE workflow_id = $1', [wf.id]);
+      await client.query(
+        `DELETE FROM parallel_joins
+         WHERE run_id IN (SELECT id FROM workflow_runs WHERE workflow_id = $1)`,
+        [wf.id],
+      );
+      await client.query('DELETE FROM workflow_runs WHERE workflow_id = $1', [wf.id]);
+      await client.query('DELETE FROM workflows WHERE id = $1', [wf.id]);
+      await client.query('COMMIT');
+      return {
+        status: 200,
+        id: wf.id,
+        name: wf.name,
+        deletedRuns,
+        deletedJobs,
+        deletedDeadJobs,
+        deletedSecrets: Number(secretRows[0].n),
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  });
+  if (result.status === 404) {
+    res.status(404).json({ error: 'workflow not found' });
+    return;
+  }
+  if (result.status === 409) {
+    res.status(409).json({
+      error: result.error,
+      ...(result.activeRuns === undefined ? {} : { activeRuns: result.activeRuns }),
+      ...(result.activeJobs === undefined ? {} : { activeJobs: result.activeJobs }),
+    });
+    return;
+  }
+  res.json({
+    deleted: true,
+    id: result.id,
+    name: result.name,
+    deletedRuns: result.deletedRuns,
+    deletedJobs: result.deletedJobs,
+    deletedDeadJobs: result.deletedDeadJobs,
+    deletedSecrets: result.deletedSecrets,
+  });
+}));
+
 // Manual run (phase 4, item 26): the request body is the run input,
 // whole, null, scalar, and array included, and no body is an empty
 // object. Strict like the other operator actions: a stray query key
@@ -683,13 +877,21 @@ app.post('/workflows/:id/run', handle(async (req, res) => {
     res.status(400).json({ error: inputError });
     return;
   }
-  const { runId, jobId } = await scheduleRun({
-    workflowId: req.params.id,
-    workflowName: rows[0].name as string,
-    trigger: 'manual',
-    input: req.body,
-  });
-  res.status(202).json({ runId, jobId, workflowId: req.params.id });
+  try {
+    const { runId, jobId } = await scheduleRun({
+      workflowId: req.params.id,
+      workflowName: rows[0].name as string,
+      trigger: 'manual',
+      input: req.body,
+    });
+    res.status(202).json({ runId, jobId, workflowId: req.params.id });
+  } catch (err) {
+    if (err instanceof WorkflowNotFoundError) {
+      res.status(404).json({ error: 'workflow not found' });
+      return;
+    }
+    throw err;
+  }
 }));
 
 // Last manual input (phase 4, item 27): what the Run dialog prefills.
@@ -786,12 +988,21 @@ app.post('/workflows/:id/trigger', handle(async (req, res) => {
     res.status(400).json({ error: inputError });
     return;
   }
-  const result = await triggerWorkflow({
-    workflowId: req.params.id,
-    workflowName: wf.name as string,
-    eventId,
-    input: req.body,
-  });
+  let result;
+  try {
+    result = await triggerWorkflow({
+      workflowId: req.params.id,
+      workflowName: wf.name as string,
+      eventId,
+      input: req.body,
+    });
+  } catch (err) {
+    if (err instanceof WorkflowNotFoundError) {
+      res.status(404).json({ error: 'workflow not found' });
+      return;
+    }
+    throw err;
+  }
   res.status(result.deduped ? 200 : 202).json({
     runId: result.runId,
     jobId: result.jobId,
@@ -811,10 +1022,9 @@ app.post('/workflows/:id/secrets', handle(async (req, res) => {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
-  const { rows } = await pool.query('SELECT id FROM workflows WHERE id = $1', [
-    req.params.id,
-  ]);
-  if (rows.length === 0) {
+  const { rows: existing } = await pool.query(
+    'SELECT id FROM workflows WHERE id = $1', [req.params.id]);
+  if (existing.length === 0) {
     res.status(404).json({ error: 'workflow not found' });
     return;
   }
@@ -836,19 +1046,41 @@ app.post('/workflows/:id/secrets', handle(async (req, res) => {
     }
     throw err;
   }
-  const { rows: srows } = await pool.query(
-    `INSERT INTO secrets (workflow_id, name, iv, ciphertext, wrapped_dek, wrapped_dek_iv)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     ON CONFLICT (workflow_id, name) DO UPDATE
-       SET iv = EXCLUDED.iv,
-           ciphertext = EXCLUDED.ciphertext,
-           wrapped_dek = EXCLUDED.wrapped_dek,
-           wrapped_dek_iv = EXCLUDED.wrapped_dek_iv,
-           updated_at = now()
-     RETURNING name, created_at, updated_at`,
-    [req.params.id, name, encrypted.iv, encrypted.ciphertext, encrypted.wrappedDek, encrypted.wrappedDekIv],
-  );
-  res.status(201).json(srows[0]);
+  // Shared workflow lock, the scheduleRun rule: a secret save racing
+  // delete either lands first (and is deleted with the workflow) or
+  // waits and answers not found, never a foreign-key 500.
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT id FROM workflows WHERE id = $1 FOR SHARE',
+      [req.params.id],
+    );
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'workflow not found' });
+      return;
+    }
+    const { rows: srows } = await client.query(
+      `INSERT INTO secrets (workflow_id, name, iv, ciphertext, wrapped_dek, wrapped_dek_iv)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (workflow_id, name) DO UPDATE
+         SET iv = EXCLUDED.iv,
+             ciphertext = EXCLUDED.ciphertext,
+             wrapped_dek = EXCLUDED.wrapped_dek,
+             wrapped_dek_iv = EXCLUDED.wrapped_dek_iv,
+             updated_at = now()
+       RETURNING name, created_at, updated_at`,
+      [req.params.id, name, encrypted.iv, encrypted.ciphertext, encrypted.wrappedDek, encrypted.wrappedDekIv],
+    );
+    await client.query('COMMIT');
+    res.status(201).json(srows[0]);
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }));
 
 app.get('/workflows/:id/secrets', handle(async (req, res) => {
@@ -1287,6 +1519,15 @@ app.get('/workflows/:id/runs', handle(async (req, res) => {
     [req.params.id, status, ...cursorParams(cursor), limit + 1],
   );
   const page = sendPageCursor(res, rows, limit);
+  // Exact history size rides the header, the dead-letter rule: the
+  // delete confirm names how many runs go with the workflow, and a
+  // page length cannot say that past the limit.
+  const { rows: countRows } = await pool.query(
+    `SELECT count(*) AS n FROM workflow_runs
+     WHERE workflow_id = $1 AND ($2::text IS NULL OR status = $2)`,
+    [req.params.id, status],
+  );
+  res.set('X-Total-Count', String(countRows[0].n));
   // duration_ms is a bigint in SQL (a run can wait past the int range
   // of milliseconds), which pg hands back as a string. Numbers are
   // exact here for any plausible duration, so convert at the edge.
@@ -1406,7 +1647,16 @@ app.post('/runs/:id/rerun', handle(async (req, res) => {
       override = { input };
     }
   }
-  const result = await rerunRun(req.params.id, override);
+  let result;
+  try {
+    result = await rerunRun(req.params.id, override);
+  } catch (err) {
+    if (err instanceof WorkflowNotFoundError) {
+      res.status(404).json({ error: 'workflow not found' });
+      return;
+    }
+    throw err;
+  }
   if (!result.ok) {
     if (result.reason === 'not_found') {
       res.status(404).json({ error: 'run not found' });
@@ -1822,7 +2072,9 @@ app.post('/jobs/:id/replay', handle(async (req, res) => {
     `SELECT ${JOB_COLUMNS} FROM jobs WHERE id = $1`,
     [req.params.id],
   );
-  res.json(rows[0]);
+  // The replay committed, so it succeeded even if a cancel plus
+  // workflow delete removed the job before this re-read.
+  res.json(rows[0] ?? { id: req.params.id, status: 'queued', replayed: true });
 }));
 
 // Last-resort error handler: a failed request is a 500 with a JSON error,

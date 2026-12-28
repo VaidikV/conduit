@@ -748,6 +748,13 @@ function maxAttemptsFor(step: StepDefinition): number {
   return retry?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 }
 
+export class WorkflowNotFoundError extends Error {
+  constructor() {
+    super('workflow not found');
+    this.name = 'WorkflowNotFoundError';
+  }
+}
+
 /**
  * Create the run row and enqueue its job in ONE transaction, then ring the
  * bell. Either both exist or neither does: no orphan runs, no orphan jobs.
@@ -777,6 +784,16 @@ export async function scheduleRun(
   const managed = client === undefined;
   try {
     if (managed) await c.query('BEGIN');
+    // Hold the workflow row shared for the length of the transaction.
+    // Delete takes it exclusively, so a start and a delete serialize:
+    // either the run exists first and delete refuses it as active, or
+    // delete commits first and this start answers workflow not found
+    // instead of dying on the foreign key.
+    const { rows: wfRows } = await c.query(
+      'SELECT id FROM workflows WHERE id = $1 FOR SHARE',
+      [opts.workflowId],
+    );
+    if (wfRows.length === 0) throw new WorkflowNotFoundError();
     // The input is recorded on the run row, not only in the job payload
     // (phase 4, item 9): jobs are the delivery mechanism and get cleaned
     // up, the run is the audit log, and a re-run copies its input from
@@ -874,6 +891,10 @@ export async function triggerWorkflow(opts: {
         `SELECT run_id FROM webhook_deliveries WHERE workflow_id = $1 AND event_id = $2`,
         [opts.workflowId, opts.eventId],
       );
+      // A workflow delete can commit between the rollback above and
+      // this read, taking the original delivery with it. That is a
+      // workflow that no longer exists, not a server error.
+      if (erows.length === 0) throw new WorkflowNotFoundError();
       return { runId: erows[0].run_id as string, jobId: null, deduped: true };
     }
     await client.query('COMMIT');
