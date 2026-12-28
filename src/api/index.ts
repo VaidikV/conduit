@@ -422,7 +422,22 @@ app.patch('/workflows/:id', handle(async (req, res) => {
   );
 }));
 
+// Manual run (phase 4, item 26): the request body is the run input,
+// whole, null, scalar, and array included, and no body is an empty
+// object. Strict like the other operator actions: a stray query key
+// or a non-JSON body is a 400, because a silently dropped body would
+// start the run with {} while looking like it took the input sent.
 app.post('/workflows/:id/run', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
+  const { hasBody, isJson } = bodyEvidence(req);
+  if (hasBody && !isJson) {
+    res.status(400).json({ error: 'run body must be JSON' });
+    return;
+  }
   const { rows } = await pool.query('SELECT id, name FROM workflows WHERE id = $1', [
     req.params.id,
   ]);

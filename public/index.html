@@ -369,26 +369,28 @@
     word-break: break-word;
   }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
-  /* Re-run confirm: a modal dialog, because the input editor needs
-     room a native confirm cannot give. It fits the phone with a
-     margin on both sides, and the textarea caps its height so the
-     actions never scroll off a short screen. */
-  dialog#rerunDialog {
+  /* Input dialogs (manual Run, re-run confirm): a modal dialog,
+     because the input editor needs room a native confirm cannot
+     give. It fits the phone with a margin on both sides, and the
+     textarea caps its height so the actions never scroll off a
+     short screen. */
+  dialog.input-dialog {
     width: min(560px, calc(100vw - 24px));
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 16px;
     color: var(--text);
     background: var(--card);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
   }
-  dialog#rerunDialog::backdrop { background: rgba(0, 0, 0, 0.35); }
-  dialog#rerunDialog h2 { font-size: 15px; margin: 0 0 8px; font-weight: 600; }
-  dialog#rerunDialog label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; }
-  dialog#rerunDialog { max-height: calc(100dvh - 24px); overflow-y: auto; }
-  dialog#rerunDialog textarea { min-height: min(196px, 34dvh); max-height: 50dvh; margin-bottom: 0; resize: none; }
-  dialog#rerunDialog textarea:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: transparent; }
+  dialog.input-dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+  dialog.input-dialog h2 { font-size: 15px; margin: 0 0 8px; font-weight: 600; }
+  dialog.input-dialog label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; }
+  dialog.input-dialog textarea { min-height: min(196px, 34dvh); max-height: 50dvh; margin-bottom: 0; resize: none; }
+  dialog.input-dialog textarea:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: transparent; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-  #rerunError:empty { display: none; }
+  .dialog-error:empty { display: none; }
   @media (max-width: 560px) {
     main { padding: 12px; }
     section.card { padding: 12px; }
@@ -515,12 +517,23 @@
     </section>
   </div>
 </main>
-<dialog id="rerunDialog" aria-labelledby="rerunTitle">
+<dialog id="runDialog" class="input-dialog" aria-labelledby="runTitle">
+  <h2 id="runTitle">Run</h2>
+  <p class="hint">Steps read this as <span class="mono">{{ input.field }}</span>. Leave <span class="mono">{}</span> for no input.</p>
+  <label for="runInput">Input (JSON)</label>
+  <textarea id="runInput" spellcheck="false"></textarea>
+  <p class="error dialog-error" id="runError" role="alert"></p>
+  <div class="dialog-actions">
+    <button class="ghost" id="runCancelBtn">Cancel</button>
+    <button id="runConfirmBtn">Run</button>
+  </div>
+</dialog>
+<dialog id="rerunDialog" class="input-dialog" aria-labelledby="rerunTitle">
   <h2 id="rerunTitle">Re-run</h2>
   <p class="hint">Every step fires again. Edit the input or leave it as is.</p>
   <label for="rerunInput">Input (JSON)</label>
   <textarea id="rerunInput" spellcheck="false"></textarea>
-  <p class="error" id="rerunError" role="alert"></p>
+  <p class="error dialog-error" id="rerunError" role="alert"></p>
   <div class="dialog-actions">
     <button class="ghost" id="rerunCancelBtn">Cancel</button>
     <button id="rerunConfirmBtn">Re-run</button>

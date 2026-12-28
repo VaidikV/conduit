@@ -142,6 +142,17 @@ const state = {
   // confirm request is in flight, so Cancel and Esc cannot orphan a
   // request or lose an edit to a failed one.
   rerunOpening: null, rerunDialog: null,
+  // The manual Run dialog (phase 4, item 26) mirrors the re-run
+  // confirm: runDialog holds the open dialog's workflow, whether
+  // the confirm request is in flight, and the created run, so the
+  // close handler can land focus deterministically even though the
+  // tick rebuilds the workflow list meanwhile.
+  runDialog: null,
+  // A press down on a workflow row or Run button defers the tick
+  // rebuild until release, the run list rule: rebuilding under a
+  // finger or a held Space key destroys the pressed element before
+  // release and eats the tap.
+  wfPressed: false, wfPending: false,
   detailKey: null,
 };
 
@@ -262,6 +273,10 @@ async function refreshHealth() {
 }
 
 async function refreshWorkflows() {
+  if (state.wfPressed) {
+    state.wfPending = true;
+    return;
+  }
   const seq = ++state.wfSeq;
   // The input caps at 200 characters (maxlength), matching the API.
   // Clamp here too: a longer search would 400, the tick would swallow
@@ -276,6 +291,14 @@ async function refreshWorkflows() {
     ? await Promise.all([api('/workflows'), api(`/workflows?${qs}`)])
     : [await api('/workflows'), null];
   if (seq !== state.wfSeq) return;
+  // A press that landed while this fetch was in flight gets the
+  // same protection as one down at tick start, the refreshRuns
+  // rule: rebuilding now would detach the pressed row or Run
+  // button and eat the tap, so defer to the release handler.
+  if (state.wfPressed) {
+    state.wfPending = true;
+    return;
+  }
   // The full and filtered lists are two requests: a workflow created
   // between them can be in the slice but not the full list, which would
   // render an impossible count like "2 of 1" and hide that row from the
@@ -307,13 +330,30 @@ async function refreshWorkflows() {
   if (selected) setRunsTitle(selected);
   const wfs = shown ?? all;
   const el = $('workflowList');
+  // The rebuild detaches the focused Run button, and the Run dialog
+  // cancel path lands focus there on purpose: capture it now and
+  // hand it to the rebuilt button, or to the search box when the
+  // row left the list, instead of dropping to BODY at the next
+  // tick. Focus inside the open dialog is the textarea, never a
+  // Run button, so this cannot steal from the dialog.
+  const active = document.activeElement;
+  const focusedRunWf = active?.classList?.contains('runBtn') &&
+    el.contains(active) ? active.dataset.wf : null;
+  const restoreRunFocus = () => {
+    if (focusedRunWf === null) return;
+    const target = el.querySelector(`.runBtn[data-wf="${focusedRunWf}"]`);
+    if (target && !target.disabled) target.focus({ preventScroll: true });
+    else $('wfSearch').focus({ preventScroll: true });
+  };
   if (all.length === 0) {
     el.innerHTML = '<p class="empty">No workflows yet. Create one below.</p>';
+    restoreRunFocus();
     return;
   }
   if (wfs.length === 0) {
     const what = trigger ? `${trigger} workflows` : 'workflows';
     el.innerHTML = `<p class="empty">No ${esc(what)}${search ? ` match &ldquo;${esc(search)}&rdquo;` : ''}.</p>`;
+    restoreRunFocus();
     return;
   }
   const count = filtering
@@ -345,20 +385,12 @@ async function refreshWorkflows() {
     });
   });
   el.querySelectorAll('.runBtn').forEach((btn) => {
-    btn.addEventListener('click', async (e) => {
+    btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      btn.disabled = true;
-      try {
-        await api(`/workflows/${btn.dataset.wf}/run`, { method: 'POST', body: '{}' });
-        clearRunStatus();
-        selectWorkflow(btn.dataset.wf);
-      } catch (err) {
-        alert(err.message);
-      } finally {
-        btn.disabled = false;
-      }
+      openRunDialog(btn.dataset.wf);
     });
   });
+  restoreRunFocus();
 }
 
 async function selectWorkflow(wfId) {
@@ -612,7 +644,7 @@ function editedInputError(value) {
 // that cannot start; the server still has the final say at confirm.
 async function rerunRun(runId, btn) {
   if (state.rerunning.has(runId) || state.rerunOpening !== null ||
-      state.rerunDialog !== null) return;
+      state.rerunDialog !== null || state.runDialog !== null) return;
   captureActionFocus(runId);
   state.rerunOpening = runId;
   let run = null;
@@ -732,14 +764,142 @@ async function rerunDialogClosed() {
           `#runList .cancelBtn[data-run="${ctx.runId}"], #runList .rerunBtn[data-run="${ctx.runId}"]`)
         : null;
     if (target && !target.disabled) target.focus({ preventScroll: true });
-    else if (ctx.focusSurface !== null) $('runsTitle').focus({ preventScroll: true });
+    else if (ctx.focusSurface !== null ||
+        !document.activeElement || document.activeElement === document.body ||
+        $('rerunDialog').contains(document.activeElement)) {
+      // No snapshot surface means the tap never focused a button
+      // (Safari, iOS): if the tick detached whatever focus had,
+      // land on the Runs title instead of BODY, the Run dialog rule.
+      $('runsTitle').focus({ preventScroll: true });
+    }
     return;
   }
-  const hadFocus = ctx.focusSurface !== null;
+  const hadFocus = ctx.focusSurface !== null ||
+    !document.activeElement || document.activeElement === document.body ||
+    $('rerunDialog').contains(document.activeElement);
   clearRunStatus();
   if (hadFocus) state.detailFocusIntent = ctx.created.runId;
   await refreshRuns().catch(() => {});
   await selectRun(ctx.created.runId).catch(() => {});
+}
+
+// Manual Run opens the same input dialog as the re-run confirm
+// (phase 4, item 26), prefilled with an empty object: the Run button
+// used to send {} unconditionally, so a workflow reading
+// {{ input.field }} could not be exercised from the UI at all. The
+// title names the workflow with the shared label rules, capped at
+// two lines with the short id on its own line for same-named
+// workflows, so the operator can tell which workflow is about to
+// run without a long name stacking the dialog tall.
+function openRunDialog(wfId) {
+  if (state.runDialog !== null || state.rerunDialog !== null ||
+      state.rerunOpening !== null) return;
+  const wf = state.workflows.find((w) => w.id === wfId);
+  const label = wf ? wfLabel(wf) : wfId;
+  const title = $('runTitle');
+  title.title = `Run ${label}`;
+  title.setAttribute('aria-label', `Run ${label}`);
+  const dup = wf !== undefined && label !== wf.name;
+  title.innerHTML =
+    `<span class="runs-title-text">Run ${esc(wf ? wf.name : label)}</span>` +
+    (dup ? ` <span class="runs-title-id">${esc(label.slice(wf.name.length).trim())}</span>` : '');
+  state.runDialog = { wfId, submitting: false, created: null };
+  $('runInput').value = '{}';
+  $('runInput').disabled = false;
+  $('runError').textContent = '';
+  $('runCancelBtn').disabled = false;
+  $('runConfirmBtn').disabled = false;
+  $('runDialog').showModal();
+  $('runInput').focus();
+  // Cursor inside the braces: typing a field is the next move, and
+  // the empty object stays valid until the operator changes it.
+  $('runInput').setSelectionRange(1, 1);
+}
+
+// Confirm stays in the dialog while the request is in flight, the
+// re-run rule: invalid JSON and a failed start show inline with the
+// edit intact, and only a created run closes the dialog. The parsed
+// value is the input whole, null, scalar, and array included,
+// exactly what the API stores.
+async function confirmRun() {
+  const ctx = state.runDialog;
+  if (!ctx || ctx.submitting) return;
+  let input;
+  try {
+    input = JSON.parse($('runInput').value);
+  } catch {
+    $('runError').textContent =
+      'Input is not valid JSON. Fix it, or cancel to start nothing.';
+    $('runInput').focus();
+    return;
+  }
+  const inputError = editedInputError(input);
+  if (inputError) {
+    $('runError').textContent = inputError;
+    $('runInput').focus();
+    return;
+  }
+  ctx.submitting = true;
+  $('runInput').disabled = true;
+  $('runCancelBtn').disabled = true;
+  $('runConfirmBtn').disabled = true;
+  $('runError').textContent = '';
+  try {
+    ctx.created = await api(`/workflows/${ctx.wfId}/run`, {
+      method: 'POST', body: JSON.stringify(input),
+    });
+  } catch (err) {
+    ctx.submitting = false;
+    $('runInput').disabled = false;
+    $('runCancelBtn').disabled = false;
+    $('runConfirmBtn').disabled = false;
+    $('runError').textContent = err.message;
+    $('runConfirmBtn').focus();
+    return;
+  }
+  $('runDialog').close();
+}
+
+// Closing is where focus and the fresh run land, however it closed,
+// and the landing must not depend on input modality: Safari and iOS
+// never focus the tapped Run button, keyboard does, and the tick
+// rebuilds the workflow list under either, detaching whatever the
+// native dialog restore pointed at. So whenever focus would drop
+// to BODY (or is still inside the closing dialog), land it
+// explicitly; a live element outside the dialog is deliberate focus
+// and stays put. Cancel and Esc create nothing and hand back to
+// the rebuilt Run button, falling back to the search box when the
+// workflow was filtered or deleted out of the list meanwhile. A
+// created run keeps the old landing: the status filter clears so
+// the fresh run is visible, its workflow is selected, and focus
+// lands on the Runs title.
+async function runDialogClosed() {
+  const ctx = state.runDialog;
+  state.runDialog = null;
+  if (!ctx) return;
+  const lost = () => {
+    const active = document.activeElement;
+    return !active || active === document.body ||
+      $('runDialog').contains(active);
+  };
+  if (!ctx.created) {
+    if (lost()) {
+      const target = document.querySelector(
+        `#workflowList .runBtn[data-wf="${ctx.wfId}"]`);
+      if (target && !target.disabled) target.focus({ preventScroll: true });
+      else $('wfSearch').focus({ preventScroll: true });
+    }
+    return;
+  }
+  clearRunStatus();
+  await selectWorkflow(ctx.wfId).catch(() => {});
+  // selectWorkflow ends with an unawaited list refresh whose rebuild
+  // detaches the restored Run button, so a focus still sitting on
+  // that button is lost focus too, just not yet.
+  const active = document.activeElement;
+  if (lost() || active?.classList?.contains('runBtn')) {
+    $('runsTitle').focus({ preventScroll: true });
+  }
 }
 
 // Pretty JSON for the detail view, capped: a poison huge input or
@@ -2184,8 +2344,44 @@ window.addEventListener('pageshow', () => {
   window.addEventListener('keyup', (e) => { if (e.key === ' ') release(); });
   window.addEventListener('blur', release);
 }
+// Same press tracking for workflow rows and Run buttons:
+// refreshWorkflows defers its rebuild while a press is down, and
+// release runs the deferred refresh.
+{
+  const el = $('workflowList');
+  const release = () => {
+    if (!state.wfPressed) return;
+    state.wfPressed = false;
+    if (state.wfPending) {
+      state.wfPending = false;
+      refreshWorkflows().catch(() => {});
+    }
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.row')) state.wfPressed = true;
+  });
+  el.addEventListener('keydown', (e) => {
+    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn')) {
+      state.wfPressed = true;
+    }
+  });
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
+  window.addEventListener('keyup', (e) => {
+    if (e.key === ' ' || e.key === 'Enter') release();
+  });
+  window.addEventListener('blur', release);
+}
 $('createBtn').addEventListener('click', createWorkflow);
 $('saveSecretBtn').addEventListener('click', saveSecret);
+$('runConfirmBtn').addEventListener('click', confirmRun);
+$('runCancelBtn').addEventListener('click', () => $('runDialog').close());
+// Same in-flight rule as the re-run dialog: Esc must not close over
+// a confirm request and leave a second run one click away.
+$('runDialog').addEventListener('cancel', (e) => {
+  if (state.runDialog?.submitting) e.preventDefault();
+});
+$('runDialog').addEventListener('close', runDialogClosed);
 $('rerunConfirmBtn').addEventListener('click', confirmRerun);
 $('rerunCancelBtn').addEventListener('click', () => $('rerunDialog').close());
 // Esc fires cancel before close: while a confirm is in flight it must
