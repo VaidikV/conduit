@@ -148,6 +148,14 @@ const state = {
   // close handler can land focus deterministically even though the
   // tick rebuilds the workflow list meanwhile.
   runDialog: null, runOpening: null, pausing: new Set(),
+  // Duplicate and edit dialogs (phase 4, items 29 and 30) follow the
+  // Run dialog rules: one dialog at a time across all four, confirm
+  // failures stay inline with the edit intact, and a fresh webhook
+  // secret is shown inside the dialog because shown-once text below
+  // the fold is shown-never. wfOpening names the workflow whose
+  // fresh row is being fetched to prefill, so a double tap cannot
+  // open either dialog twice.
+  dupDialog: null, editDialog: null, wfOpening: null,
   // A press down on a workflow row or Run button defers the tick
   // rebuild until release, the run list rule: rebuilding under a
   // finger or a held Space key destroys the pressed element before
@@ -337,10 +345,10 @@ async function refreshWorkflows() {
   // tick. Focus inside the open dialog is the textarea, never a
   // Run button, so this cannot steal from the dialog.
   const active = document.activeElement;
-  const focusedBtn = (active?.classList?.contains('runBtn') ||
-    active?.classList?.contains('pauseBtn')) && el.contains(active)
-    ? { cls: active.classList.contains('runBtn') ? 'runBtn' : 'pauseBtn',
-        wf: active.dataset.wf }
+  const rowBtnCls = ['runBtn', 'pauseBtn', 'editBtn', 'dupBtn']
+    .find((cls) => active?.classList?.contains(cls));
+  const focusedBtn = rowBtnCls && el.contains(active)
+    ? { cls: rowBtnCls, wf: active.dataset.wf }
     : null;
   const restoreRunFocus = () => {
     if (focusedBtn === null) return;
@@ -374,19 +382,23 @@ async function refreshWorkflows() {
             ? 'webhook'
             : 'manual';
       const paused = type === 'cron' && w.schedule_paused === true;
-      return `<div class="row ${state.selectedWf === w.id ? 'selected' : ''}" data-wf="${esc(w.id)}">
+      return `<div class="row wf-row ${state.selectedWf === w.id ? 'selected' : ''}" data-wf="${esc(w.id)}">
         <div class="grow">
           <div class="name" title="${esc(w.name)}">${esc(w.name)}</div>
           <div class="sub">${label}${paused ? ' <span class="keep">paused</span>' : w.next_run_at ? ' <span class="keep">next ' + fmtTime(w.next_run_at, typeof trigger?.timezone === 'string' ? trigger.timezone : undefined) + '</span>' : ''}</div>
         </div>
         ${type === 'cron' ? `<button class="ghost pauseBtn" data-wf="${esc(w.id)}"${state.pausing.has(w.id) ? ' disabled' : ''}>${paused ? 'Resume' : 'Pause'}</button>` : ''}
         <button class="runBtn" data-wf="${esc(w.id)}">Run</button>
+        ${state.selectedWf === w.id ? `<div class="wf-actions">
+          <button class="ghost editBtn" data-wf="${esc(w.id)}">Edit</button>
+          <button class="ghost dupBtn" data-wf="${esc(w.id)}">Duplicate</button>
+        </div>` : ''}
       </div>`;
     })
     .join('');
   el.querySelectorAll('.row').forEach((row) => {
     row.addEventListener('click', (e) => {
-      if (e.target.closest('.runBtn, .pauseBtn')) return;
+      if (e.target.closest('.runBtn, .pauseBtn, .editBtn, .dupBtn')) return;
       selectWorkflow(row.dataset.wf);
     });
   });
@@ -400,6 +412,18 @@ async function refreshWorkflows() {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       togglePause(btn.dataset.wf);
+    });
+  });
+  el.querySelectorAll('.editBtn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openEditDialog(btn.dataset.wf);
+    });
+  });
+  el.querySelectorAll('.dupBtn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openDupDialog(btn.dataset.wf);
     });
   });
   restoreRunFocus();
@@ -657,7 +681,8 @@ function editedInputError(value) {
 async function rerunRun(runId, btn) {
   if (state.rerunning.has(runId) || state.rerunOpening !== null ||
       state.rerunDialog !== null || state.runDialog !== null ||
-      state.runOpening !== null) return;
+      state.runOpening !== null || state.dupDialog !== null ||
+      state.editDialog !== null || state.wfOpening !== null) return;
   captureActionFocus(runId);
   state.rerunOpening = runId;
   let run = null;
@@ -829,6 +854,298 @@ async function togglePause(wfId) {
   }
 }
 
+// Duplicate and edit (phase 4, items 29 and 30): the selected row
+// carries both actions, so the list stays one Run button per row.
+// Both dialogs prefill from a fresh list fetch, the re-run rule: the
+// editor shows what is stored now, not a tick-old row. A fresh
+// webhook secret (a webhook clone, or an edit that becomes webhook)
+// is shown inside the dialog with a Done button, because the
+// shown-once box in the New workflow card can sit below the fold.
+function anyWfDialogOpen() {
+  return state.runDialog !== null || state.runOpening !== null ||
+    state.rerunDialog !== null || state.rerunOpening !== null ||
+    state.dupDialog !== null || state.editDialog !== null ||
+    state.wfOpening !== null;
+}
+
+async function fetchWorkflowFresh(wfId) {
+  const all = await api('/workflows');
+  return all.find((w) => w.id === wfId) ?? null;
+}
+
+function dialogFocusLost(dialogId) {
+  const active = document.activeElement;
+  return !active || active === document.body || $(dialogId).contains(active);
+}
+
+function landOnRowButton(cls, wfId) {
+  const target = document.querySelector(
+    `#workflowList .${cls}[data-wf="${wfId}"]`);
+  if (target && !target.disabled) target.focus({ preventScroll: true });
+  else $('wfSearch').focus({ preventScroll: true });
+}
+
+async function openDupDialog(wfId) {
+  if (anyWfDialogOpen()) return;
+  state.wfOpening = wfId;
+  let wf = null;
+  let failed = false;
+  try {
+    wf = await fetchWorkflowFresh(wfId);
+  } catch (err) {
+    failed = true;
+    alert(err.message);
+  } finally {
+    state.wfOpening = null;
+  }
+  if (failed) return;
+  if (!wf) {
+    alert('workflow not found');
+    refreshWorkflows().catch(() => {});
+    return;
+  }
+  if (anyWfDialogOpen()) return;
+  const type = wf.definition?.trigger?.type;
+  state.dupDialog = { wfId, submitting: false, created: null, nameEdited: false };
+  $('dupTitle').textContent = 'Duplicate workflow';
+  $('dupHint').textContent = type === 'cron'
+    ? 'The copy starts paused. Secrets are not copied.'
+    : type === 'webhook'
+      ? 'The copy gets a fresh webhook secret. Named secrets are not copied.'
+      : 'Secrets are not copied.';
+  $('dupName').value = `${wf.name}-copy`;
+  $('dupName').disabled = false;
+  $('dupError').textContent = '';
+  $('dupForm').hidden = false;
+  $('dupSecret').hidden = true;
+  $('dupCancelBtn').disabled = false;
+  $('dupConfirmBtn').disabled = false;
+  $('dupDialog').showModal();
+  $('dupName').focus();
+  $('dupName').select();
+}
+
+async function confirmDup() {
+  const ctx = state.dupDialog;
+  if (!ctx || ctx.submitting) return;
+  const name = $('dupName').value.trim();
+  if (ctx.nameEdited && name.length === 0) {
+    $('dupError').textContent = 'Name is required.';
+    $('dupName').focus();
+    return;
+  }
+  // Untouched prefill sends no name: the server uniquifies the
+  // default (-copy, -copy-2) under its lock, which a name typed here
+  // cannot know about. Untouched is tracked by the input event, not
+  // by comparing values: the input element itself rewrites some
+  // names (a newline never survives into its value), and comparing
+  // would read that rewrite as an edit. An edited name is used as
+  // given.
+  const body = ctx.nameEdited ? { name } : {};
+  ctx.submitting = true;
+  $('dupName').disabled = true;
+  $('dupCancelBtn').disabled = true;
+  $('dupConfirmBtn').disabled = true;
+  $('dupError').textContent = '';
+  try {
+    ctx.created = await api(`/workflows/${ctx.wfId}/duplicate`, {
+      method: 'POST', body: JSON.stringify(body),
+    });
+  } catch (err) {
+    ctx.submitting = false;
+    $('dupName').disabled = false;
+    $('dupCancelBtn').disabled = false;
+    $('dupConfirmBtn').disabled = false;
+    $('dupError').textContent = err.message;
+    $('dupConfirmBtn').focus();
+    return;
+  }
+  if (ctx.created.webhook_secret) {
+    ctx.submitting = false;
+    $('dupTitle').textContent = 'Copy created';
+    $('dupWebhookUrl').textContent =
+      `${location.origin}/workflows/${ctx.created.id}/trigger`;
+    $('dupWebhookSecret').textContent = ctx.created.webhook_secret;
+    $('dupForm').hidden = true;
+    $('dupSecret').hidden = false;
+    $('dupDoneBtn').focus();
+    return;
+  }
+  $('dupDialog').close();
+}
+
+async function dupDialogClosed() {
+  const ctx = state.dupDialog;
+  state.dupDialog = null;
+  if (!ctx) return;
+  if (!ctx.created) {
+    if (dialogFocusLost('dupDialog')) landOnRowButton('dupBtn', ctx.wfId);
+    return;
+  }
+  // Land on the copy, the create rule: clear filters that would hide
+  // it, select it, and focus the Runs title.
+  clearWfFilter();
+  clearRunStatus();
+  await refreshWorkflows().catch(() => {});
+  await selectWorkflow(ctx.created.id).catch(() => {});
+  if (dialogFocusLost('dupDialog') ||
+      document.activeElement?.classList?.contains('dupBtn')) {
+    $('runsTitle').focus({ preventScroll: true });
+  }
+}
+
+async function openEditDialog(wfId) {
+  if (anyWfDialogOpen()) return;
+  state.wfOpening = wfId;
+  let wf = null;
+  let failed = false;
+  try {
+    wf = await fetchWorkflowFresh(wfId);
+  } catch (err) {
+    failed = true;
+    alert(err.message);
+  } finally {
+    state.wfOpening = null;
+  }
+  if (failed) return;
+  if (!wf) {
+    alert('workflow not found');
+    refreshWorkflows().catch(() => {});
+    return;
+  }
+  if (anyWfDialogOpen()) return;
+  state.editDialog = {
+    wfId, submitting: false, saved: null,
+    originalName: wf.name, originalDef: wf.definition,
+    version: wf.version, nameEdited: false, defEdited: false,
+  };
+  $('editTitle').textContent = 'Edit workflow';
+  $('editName').value = wf.name;
+  $('editName').disabled = false;
+  $('editDef').value = JSON.stringify(orderedDefinition(wf.definition), null, 2);
+  $('editDef').disabled = false;
+  $('editError').textContent = '';
+  $('editForm').hidden = false;
+  $('editSecret').hidden = true;
+  $('editCancelBtn').disabled = false;
+  $('editConfirmBtn').disabled = false;
+  $('editDialog').showModal();
+  $('editName').focus();
+  $('editName').setSelectionRange($('editName').value.length, $('editName').value.length);
+}
+
+// jsonb returns keys in its own order (steps first), which buries
+// the trigger below the fold in the editor. Version, trigger, then
+// the rest, steps last: the shape creation shows.
+function orderedDefinition(def) {
+  if (def === null || typeof def !== 'object' || Array.isArray(def)) return def;
+  const out = {};
+  for (const key of ['version', 'trigger']) {
+    if (key in def) out[key] = def[key];
+  }
+  for (const key of Object.keys(def)) {
+    if (key !== 'version' && key !== 'trigger' && key !== 'steps') out[key] = def[key];
+  }
+  if ('steps' in def) out.steps = def.steps;
+  return out;
+}
+
+async function confirmEdit() {
+  const ctx = state.editDialog;
+  if (!ctx || ctx.submitting) return;
+  // Only changed fields go in the PATCH: resending an untouched
+  // definition would reset the cron schedule for a rename, and an
+  // untouched dialog saves nothing at all. Changed is tracked by
+  // input events, not value comparison: the name input rewrites
+  // some stored names on its own (newlines), and a stored definition
+  // deeper than the editor rules must not block a rename-only save.
+  const body = {};
+  if (ctx.nameEdited) {
+    const name = $('editName').value.trim();
+    if (name.length === 0) {
+      $('editError').textContent = 'Name is required.';
+      $('editName').focus();
+      return;
+    }
+    if (name !== ctx.originalName) body.name = name;
+  }
+  if (ctx.defEdited) {
+    let definition;
+    try {
+      definition = JSON.parse($('editDef').value);
+    } catch {
+      $('editError').textContent =
+        'Definition is not valid JSON. Fix it, or cancel to keep the current one.';
+      $('editDef').focus();
+      return;
+    }
+    const defError = editedInputError(definition);
+    if (defError) {
+      $('editError').textContent = defError.replace(/^input/, 'definition');
+      $('editDef').focus();
+      return;
+    }
+    const originalTooDeep = editedInputError(ctx.originalDef) !== null;
+    if (originalTooDeep ||
+        canonicalJson(definition) !== canonicalJson(ctx.originalDef)) {
+      body.definition = definition;
+    }
+  }
+  if (Object.keys(body).length === 0) {
+    $('editDialog').close();
+    return;
+  }
+  if (Number.isInteger(ctx.version)) body.expectedVersion = ctx.version;
+  ctx.submitting = true;
+  $('editName').disabled = true;
+  $('editDef').disabled = true;
+  $('editCancelBtn').disabled = true;
+  $('editConfirmBtn').disabled = true;
+  $('editError').textContent = '';
+  try {
+    ctx.saved = await api(`/workflows/${ctx.wfId}`, {
+      method: 'PATCH', body: JSON.stringify(body),
+    });
+  } catch (err) {
+    ctx.submitting = false;
+    $('editName').disabled = false;
+    $('editDef').disabled = false;
+    $('editCancelBtn').disabled = false;
+    $('editConfirmBtn').disabled = false;
+    $('editError').textContent = err.message;
+    $('editConfirmBtn').focus();
+    return;
+  }
+  if (ctx.saved.webhook_secret) {
+    ctx.submitting = false;
+    $('editTitle').textContent = 'Saved';
+    $('editWebhookUrl').textContent =
+      `${location.origin}/workflows/${ctx.wfId}/trigger`;
+    $('editWebhookSecret').textContent = ctx.saved.webhook_secret;
+    $('editForm').hidden = true;
+    $('editSecret').hidden = false;
+    $('editDoneBtn').focus();
+    return;
+  }
+  $('editDialog').close();
+}
+
+async function editDialogClosed() {
+  const ctx = state.editDialog;
+  state.editDialog = null;
+  if (!ctx) return;
+  if (ctx.saved) {
+    await refreshWorkflows().catch(() => {});
+    // The row may have left the filtered list under its new name or
+    // trigger; the Runs title still names the selection either way.
+    if (state.selectedWf === ctx.wfId) {
+      const wf = state.workflows.find((w) => w.id === ctx.wfId);
+      if (wf) setRunsTitle(wf);
+    }
+  }
+  if (dialogFocusLost('editDialog')) landOnRowButton('editBtn', ctx.wfId);
+}
+
 // Manual Run opens the same input dialog as the re-run confirm
 // (phase 4, item 26), prefilled with the last hand-chosen input for
 // this workflow (item 27): retyping the same payload every run was
@@ -842,7 +1159,9 @@ async function togglePause(wfId) {
 // run without a long name stacking the dialog tall.
 async function openRunDialog(wfId) {
   if (state.runDialog !== null || state.runOpening !== null ||
-      state.rerunDialog !== null || state.rerunOpening !== null) return;
+      state.rerunDialog !== null || state.rerunOpening !== null ||
+      state.dupDialog !== null || state.editDialog !== null ||
+      state.wfOpening !== null) return;
   state.runOpening = wfId;
   let last = null;
   let loadError = null;
@@ -2436,7 +2755,7 @@ window.addEventListener('pageshow', () => {
     if (e.target.closest('.row')) state.wfPressed = true;
   });
   el.addEventListener('keydown', (e) => {
-    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn, .pauseBtn')) {
+    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn, .pauseBtn, .editBtn, .dupBtn')) {
       state.wfPressed = true;
     }
   });
@@ -2466,6 +2785,29 @@ $('rerunDialog').addEventListener('cancel', (e) => {
   if (state.rerunDialog?.submitting) e.preventDefault();
 });
 $('rerunDialog').addEventListener('close', rerunDialogClosed);
+$('dupName').addEventListener('input', () => {
+  if (state.dupDialog) state.dupDialog.nameEdited = true;
+});
+$('editName').addEventListener('input', () => {
+  if (state.editDialog) state.editDialog.nameEdited = true;
+});
+$('editDef').addEventListener('input', () => {
+  if (state.editDialog) state.editDialog.defEdited = true;
+});
+$('dupConfirmBtn').addEventListener('click', confirmDup);
+$('dupCancelBtn').addEventListener('click', () => $('dupDialog').close());
+$('dupDoneBtn').addEventListener('click', () => $('dupDialog').close());
+$('dupDialog').addEventListener('cancel', (e) => {
+  if (state.dupDialog?.submitting) e.preventDefault();
+});
+$('dupDialog').addEventListener('close', dupDialogClosed);
+$('editConfirmBtn').addEventListener('click', confirmEdit);
+$('editCancelBtn').addEventListener('click', () => $('editDialog').close());
+$('editDoneBtn').addEventListener('click', () => $('editDialog').close());
+$('editDialog').addEventListener('cancel', (e) => {
+  if (state.editDialog?.submitting) e.preventDefault();
+});
+$('editDialog').addEventListener('close', editDialogClosed);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
 
 async function tick() {

@@ -187,6 +187,49 @@ function noBodyError(req: express.Request, allowedQuery: string[]): string | nul
   return null;
 }
 
+// One name rule for create, patch, and duplicate: a non-blank string
+// Postgres text can actually hold. A NUL or lone surrogate used to
+// sail past the blank check and 500 at insert time.
+function badStringChar(value: string): string | null {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c === 0) return 'NUL';
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return 'lone surrogates';
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return 'lone surrogates';
+    }
+  }
+  return null;
+}
+
+function workflowNameError(name: unknown): string | null {
+  if (typeof name !== 'string' || name.trim().length === 0) {
+    return 'name must be a non-empty string';
+  }
+  const bad = badStringChar(name);
+  return bad === null ? null : `name cannot contain ${bad}`;
+}
+
+// A definition must store as sent, the run-input rule: an extra field
+// carrying a NUL, a lone surrogate, or a number past the double range
+// used to 500 at insert or silently store as null. The depth bound
+// matches inputs too.
+function definitionStoreError(definition: unknown): string | null {
+  const err = runInputError(definition);
+  return err === null ? null : err.replace(/^input/, 'definition');
+}
+
+function webhookSecretError(secret: unknown): string | null {
+  if (typeof secret !== 'string' || secret.length === 0 || secret.length > 255) {
+    return 'webhookSecret must be a non-empty string of at most 255 characters';
+  }
+  const bad = badStringChar(secret);
+  return bad === null ? null : `webhookSecret cannot contain ${bad}`;
+}
+
 const JOB_STATUSES = ['queued', 'claimed', 'running', 'succeeded', 'failed', 'dead', 'cancelled'];
 const JOB_COLUMNS =
   'id, queue, kind, status, attempts, max_attempts, replay_count, payload, claimed_by, created_at, updated_at';
@@ -264,7 +307,7 @@ app.get('/workflows', handle(async (req, res) => {
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const { rows } = await pool.query(
-    `SELECT id, name, definition, next_run_at, schedule_paused FROM workflows ${where}
+    `SELECT id, name, definition, next_run_at, schedule_paused, version FROM workflows ${where}
      ORDER BY name, id`,
     params,
   );
@@ -278,12 +321,18 @@ app.post('/workflows', handle(async (req, res) => {
     return;
   }
   const { name, definition, webhookSecret, schedulePaused } = req.body ?? {};
-  if (typeof name !== 'string' || name.trim().length === 0) {
-    res.status(400).json({ error: 'name is required' });
+  const nameError = workflowNameError(name);
+  if (nameError) {
+    res.status(400).json({ error: name === undefined ? 'name is required' : nameError });
     return;
   }
   if (schedulePaused !== undefined && typeof schedulePaused !== 'boolean') {
     res.status(400).json({ error: 'schedulePaused must be a boolean' });
+    return;
+  }
+  const defStoreError = definitionStoreError(definition);
+  if (defStoreError) {
+    res.status(400).json({ error: defStoreError });
     return;
   }
   try {
@@ -303,8 +352,9 @@ app.post('/workflows', handle(async (req, res) => {
   let secret: string | null = null;
   if (isWebhook) {
     if (webhookSecret !== undefined) {
-      if (typeof webhookSecret !== 'string' || webhookSecret.length === 0 || webhookSecret.length > 255) {
-        res.status(400).json({ error: 'webhookSecret must be a non-empty string of at most 255 characters' });
+      const secretError = webhookSecretError(webhookSecret);
+      if (secretError) {
+        res.status(400).json({ error: secretError });
         return;
       }
       secret = webhookSecret;
@@ -315,15 +365,15 @@ app.post('/workflows', handle(async (req, res) => {
   const { rows } = await pool.query(
     `INSERT INTO workflows (name, definition, webhook_secret, schedule_paused)
      VALUES ($1, $2, $3, $4)
-     RETURNING id, name, definition, webhook_secret, schedule_paused`,
+     RETURNING id, name, definition, webhook_secret, schedule_paused, version`,
     [name, JSON.stringify(definition), secret, schedulePaused === true],
   );
   const wf = rows[0] as Record<string, unknown>;
   // The secret is shown once, at creation. GET /workflows never returns it.
   res.status(201).json(
     secret !== null
-      ? { id: wf.id, name: wf.name, definition: wf.definition, schedule_paused: wf.schedule_paused, webhook_secret: secret }
-      : { id: wf.id, name: wf.name, definition: wf.definition, schedule_paused: wf.schedule_paused },
+      ? { id: wf.id, name: wf.name, definition: wf.definition, schedule_paused: wf.schedule_paused, version: wf.version, webhook_secret: secret }
+      : { id: wf.id, name: wf.name, definition: wf.definition, schedule_paused: wf.schedule_paused, version: wf.version },
   );
 }));
 
@@ -353,7 +403,7 @@ app.patch('/workflows/:id', handle(async (req, res) => {
     res.status(400).json({ error: `unknown query parameter: ${unknown}` });
     return;
   }
-  const { name, definition, webhookSecret, schedulePaused } = req.body ?? {};
+  const { name, definition, webhookSecret, schedulePaused, expectedVersion } = req.body ?? {};
   const hasName = name !== undefined;
   const hasDefinition = definition !== undefined;
   const hasSecret = webhookSecret !== undefined;
@@ -362,11 +412,24 @@ app.patch('/workflows/:id', handle(async (req, res) => {
     res.status(400).json({ error: 'nothing to update: pass name, definition, webhookSecret, or schedulePaused' });
     return;
   }
-  if (hasName && (typeof name !== 'string' || name.trim().length === 0)) {
-    res.status(400).json({ error: 'name must be a non-empty string' });
+  if (hasName) {
+    const nameError = workflowNameError(name);
+    if (nameError) {
+      res.status(400).json({ error: nameError });
+      return;
+    }
+  }
+  if (expectedVersion !== undefined &&
+      (!Number.isInteger(expectedVersion) || expectedVersion < 1)) {
+    res.status(400).json({ error: 'expectedVersion must be a positive integer' });
     return;
   }
   if (hasDefinition) {
+    const defStoreError = definitionStoreError(definition);
+    if (defStoreError) {
+      res.status(400).json({ error: defStoreError });
+      return;
+    }
     try {
       validateDefinition(definition);
     } catch (err) {
@@ -374,14 +437,12 @@ app.patch('/workflows/:id', handle(async (req, res) => {
       return;
     }
   }
-  if (
-    hasSecret &&
-    (typeof webhookSecret !== 'string' ||
-      webhookSecret.length === 0 ||
-      webhookSecret.length > 255)
-  ) {
-    res.status(400).json({ error: 'webhookSecret must be a non-empty string of at most 255 characters' });
-    return;
+  if (hasSecret) {
+    const secretError = webhookSecretError(webhookSecret);
+    if (secretError) {
+      res.status(400).json({ error: secretError });
+      return;
+    }
   }
   if (hasPaused && typeof schedulePaused !== 'boolean') {
     res.status(400).json({ error: 'schedulePaused must be a boolean' });
@@ -395,7 +456,7 @@ app.patch('/workflows/:id', handle(async (req, res) => {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      'SELECT id, name, definition, webhook_secret, schedule_paused FROM workflows WHERE id = $1 FOR UPDATE',
+      'SELECT id, name, definition, webhook_secret, schedule_paused, version FROM workflows WHERE id = $1 FOR UPDATE',
       [req.params.id],
     );
     if (rows.length === 0) {
@@ -404,6 +465,17 @@ app.patch('/workflows/:id', handle(async (req, res) => {
       return;
     }
     const wf = rows[0] as Record<string, unknown>;
+    // Optimistic concurrency (ADR-038): an editor that loaded version
+    // N can require it, so a save from a stale dialog conflicts
+    // instead of silently overwriting another tab. The check sits
+    // under the row lock, so it cannot race the write it guards.
+    if (expectedVersion !== undefined && wf.version !== expectedVersion) {
+      await client.query('ROLLBACK');
+      res.status(409).json({
+        error: 'workflow changed since it was loaded, cancel and reopen to see the latest',
+      });
+      return;
+    }
     const newDefinition = (hasDefinition ? definition : wf.definition) as {
       trigger?: { type?: string; cron?: string; timezone?: string };
     };
@@ -457,9 +529,10 @@ app.patch('/workflows/:id', handle(async (req, res) => {
              WHEN $7 THEN $8::timestamptz
              WHEN $5 THEN NULL
              ELSE next_run_at END,
+           version = version + 1,
            updated_at = now()
        WHERE id = $1
-       RETURNING id, name, definition, next_run_at, schedule_paused`,
+       RETURNING id, name, definition, next_run_at, schedule_paused, version`,
       [
         req.params.id,
         hasName ? name : wf.name,
@@ -475,6 +548,101 @@ app.patch('/workflows/:id', handle(async (req, res) => {
     const updated = urows[0] as Record<string, unknown>;
     res.json(
       secretIsNew ? { ...updated, webhook_secret: secret } : updated,
+    );
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}));
+
+// Duplicate a workflow (phase 4, item 29): clone the definition under
+// a new id, the create-flow answer to recreating a near-identical
+// workflow by hand. The definition copies verbatim, legacy rows
+// included: it is already stored, and re-validating would make some
+// workflows uncopyable for a rule they predate. What does not copy is
+// identity and credentials: a webhook clone gets a fresh secret
+// (returned once, like creation) and named secrets stay behind, so a
+// clone never silently shares the original's keys. Run history stays
+// behind too. A cron clone starts paused: two copies of a schedule
+// firing side by side is almost never what duplicate meant, and
+// Resume is one tap when it is. The default name is "<name>-copy",
+// then "-copy-2", "-copy-3": an advisory lock on the base name
+// serializes concurrent duplicates so two clones racing for the
+// default cannot land on the same one. An explicit name is used as
+// given, taken or not, like creation.
+app.post('/workflows/:id/duplicate', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
+  const { hasBody, isJson } = bodyEvidence(req);
+  if (hasBody && !isJson) {
+    res.status(400).json({ error: 'duplicate body must be JSON' });
+    return;
+  }
+  const body = hasBody ? req.body : {};
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    res.status(400).json({ error: 'duplicate body must be an object' });
+    return;
+  }
+  const unknownField = Object.keys(body).find((k) => k !== 'name');
+  if (unknownField !== undefined) {
+    res.status(400).json({ error: `unknown field: ${unknownField}` });
+    return;
+  }
+  if (body.name !== undefined) {
+    const nameError = workflowNameError(body.name);
+    if (nameError) {
+      res.status(400).json({ error: nameError });
+      return;
+    }
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT name, definition FROM workflows WHERE id = $1',
+      [req.params.id],
+    );
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'workflow not found' });
+      return;
+    }
+    const source = rows[0] as { name: string; definition: unknown };
+    let name = body.name as string | undefined;
+    if (name === undefined) {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `duplicate:${source.name}`,
+      ]);
+      const { rows: taken } = await client.query(
+        'SELECT name FROM workflows WHERE name = $1 OR name LIKE $2',
+        [`${source.name}-copy`, `${source.name.replace(/[\\%_]/g, '\\$&')}-copy-%`],
+      );
+      const names = new Set(taken.map((r) => (r as { name: string }).name));
+      name = `${source.name}-copy`;
+      for (let n = 2; names.has(name); n++) {
+        name = `${source.name}-copy-${n}`;
+      }
+    }
+    const triggerType = (source.definition as { trigger?: { type?: string } })
+      ?.trigger?.type;
+    const secret = triggerType === 'webhook'
+      ? randomBytes(32).toString('hex')
+      : null;
+    const { rows: inserted } = await client.query(
+      `INSERT INTO workflows (name, definition, webhook_secret, schedule_paused)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, name, definition, schedule_paused, version`,
+      [name, JSON.stringify(source.definition), secret, triggerType === 'cron'],
+    );
+    await client.query('COMMIT');
+    const wf = inserted[0] as Record<string, unknown>;
+    res.status(201).json(
+      secret !== null ? { ...wf, webhook_secret: secret } : wf,
     );
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});

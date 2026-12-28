@@ -391,6 +391,18 @@
   dialog.input-dialog textarea:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: transparent; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
   .dialog-error:empty { display: none; }
+  /* Selected-row actions (duplicate, edit): only the selected
+     workflow carries them, so the list stays one Run button per row
+     and the actions sit under the name they act on. */
+  .row.wf-row { flex-wrap: wrap; }
+  .wf-actions { display: flex; gap: 8px; flex-basis: 100%; }
+  dialog.input-dialog input { margin-bottom: 8px; }
+  dialog.input-dialog input:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: transparent; }
+  /* JSON does not wrap: a wrapped URL breaks the indentation the
+     operator reads structure from. Scroll sideways instead, the
+     desktop rule on phone too. */
+  textarea { white-space: pre; overflow-x: auto; }
+  dialog.input-dialog .secret-box { margin-top: 0; }
   @media (max-width: 560px) {
     main { padding: 12px; }
     section.card { padding: 12px; }
@@ -537,6 +549,54 @@
   <div class="dialog-actions">
     <button class="ghost" id="rerunCancelBtn">Cancel</button>
     <button id="rerunConfirmBtn">Re-run</button>
+  </div>
+</dialog>
+<dialog id="dupDialog" class="input-dialog" aria-labelledby="dupTitle">
+  <h2 id="dupTitle">Duplicate workflow</h2>
+  <div id="dupForm">
+    <p class="hint" id="dupHint"></p>
+    <label for="dupName">Name</label>
+    <input id="dupName" type="text" autocomplete="off">
+    <p class="error dialog-error" id="dupError" role="alert"></p>
+    <div class="dialog-actions">
+      <button class="ghost" id="dupCancelBtn">Cancel</button>
+      <button id="dupConfirmBtn">Duplicate</button>
+    </div>
+  </div>
+  <div id="dupSecret" hidden>
+    <div class="secret-box">
+      <strong>Webhook secret, copy it now. It is shown once.</strong>
+      <p>Trigger URL: <code id="dupWebhookUrl"></code></p>
+      <p>Secret: <code id="dupWebhookSecret"></code></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="dupDoneBtn">Done</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="editDialog" class="input-dialog" aria-labelledby="editTitle">
+  <h2 id="editTitle">Edit workflow</h2>
+  <div id="editForm">
+    <p class="hint">Changes apply to the next run and to queued runs.</p>
+    <label for="editName">Name</label>
+    <input id="editName" type="text" autocomplete="off">
+    <label for="editDef">Definition (JSON)</label>
+    <textarea id="editDef" spellcheck="false"></textarea>
+    <p class="error dialog-error" id="editError" role="alert"></p>
+    <div class="dialog-actions">
+      <button class="ghost" id="editCancelBtn">Cancel</button>
+      <button id="editConfirmBtn">Save</button>
+    </div>
+  </div>
+  <div id="editSecret" hidden>
+    <div class="secret-box">
+      <strong>Webhook secret, copy it now. It is shown once.</strong>
+      <p>Trigger URL: <code id="editWebhookUrl"></code></p>
+      <p>Secret: <code id="editWebhookSecret"></code></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="editDoneBtn">Done</button>
+    </div>
   </div>
 </dialog>
 <script src="/app.js"></script>
