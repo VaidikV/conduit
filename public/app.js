@@ -156,6 +156,9 @@ const state = {
   // fresh row is being fetched to prefill, so a double tap cannot
   // open either dialog twice.
   dupDialog: null, editDialog: null, deleteDialog: null, wfOpening: null,
+  // Workflow ids with an export download in flight, so a double
+  // tap cannot save the file twice.
+  exporting: new Set(),
   // A press down on a workflow row or Run button defers the tick
   // rebuild until release, the run list rule: rebuilding under a
   // finger or a held Space key destroys the pressed element before
@@ -436,7 +439,7 @@ async function refreshWorkflows() {
   // tick. Focus inside the open dialog is the textarea, never a
   // Run button, so this cannot steal from the dialog.
   const active = document.activeElement;
-  const rowBtnCls = ['runBtn', 'pauseBtn', 'editBtn', 'dupBtn', 'deleteBtn']
+  const rowBtnCls = ['runBtn', 'pauseBtn', 'editBtn', 'dupBtn', 'exportBtn', 'deleteBtn']
     .find((cls) => active?.classList?.contains(cls));
   const focusedBtn = rowBtnCls && el.contains(active)
     ? { cls: rowBtnCls, wf: active.dataset.wf }
@@ -483,6 +486,7 @@ async function refreshWorkflows() {
         ${state.selectedWf === w.id ? `<div class="wf-actions">
           <button class="ghost editBtn" data-wf="${esc(w.id)}">Edit</button>
           <button class="ghost dupBtn" data-wf="${esc(w.id)}">Duplicate</button>
+          <button class="ghost exportBtn" data-wf="${esc(w.id)}">Export</button>
           <button class="ghost danger deleteBtn" data-wf="${esc(w.id)}">Delete</button>
         </div>` : ''}
       </div>`;
@@ -490,7 +494,7 @@ async function refreshWorkflows() {
     .join('');
   el.querySelectorAll('.row').forEach((row) => {
     row.addEventListener('click', (e) => {
-      if (e.target.closest('.runBtn, .pauseBtn, .editBtn, .dupBtn, .deleteBtn')) return;
+      if (e.target.closest('.runBtn, .pauseBtn, .editBtn, .dupBtn, .exportBtn, .deleteBtn')) return;
       selectWorkflow(row.dataset.wf);
     });
   });
@@ -516,6 +520,12 @@ async function refreshWorkflows() {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       openDupDialog(btn.dataset.wf);
+    });
+  });
+  el.querySelectorAll('.exportBtn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      exportWorkflow(btn.dataset.wf);
     });
   });
   el.querySelectorAll('.deleteBtn').forEach((btn) => {
@@ -983,6 +993,54 @@ function landOnRowButton(cls, wfId) {
     `#workflowList .${cls}[data-wf="${wfId}"]`);
   if (target && !target.disabled) target.focus({ preventScroll: true });
   else $('wfSearch').focus({ preventScroll: true });
+}
+
+// Export (phase 4, item 32) downloads the portable envelope the
+// API builds: name and definition, no secrets, no id. The fetch
+// goes through a blob instead of a plain link so a failure (the
+// workflow deleted in another tab) reports here instead of
+// navigating the control plane to an error page, and the filename
+// is the server's slug from Content-Disposition.
+async function exportWorkflow(wfId) {
+  if (anyWfDialogOpen() || state.exporting.has(wfId)) return;
+  state.exporting.add(wfId);
+  try {
+    const res = await fetch(`/workflows/${wfId}/export`, {
+      headers: { accept: 'application/json' },
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const err = new Error(data.error || `request failed: ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('content-disposition') ?? '';
+    const filename = disposition.match(/filename="([^"]+)"/)?.[1] ??
+      'workflow.conduit.json';
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    // Revoking at once can cancel the download in some browsers;
+    // a few seconds is past every save dialog's decision point.
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch (err) {
+    if (err.status === 404) {
+      forgetWorkflow(wfId);
+      alert('workflow not found');
+      refreshWorkflows().catch(() => {});
+      refreshDead(true).catch(() => {});
+      refreshMetrics().catch(() => {});
+    } else {
+      alert(err.message);
+    }
+  } finally {
+    state.exporting.delete(wfId);
+  }
 }
 
 async function openDupDialog(wfId) {
@@ -3016,7 +3074,7 @@ window.addEventListener('pageshow', () => {
     if (e.target.closest('.row')) state.wfPressed = true;
   });
   el.addEventListener('keydown', (e) => {
-    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn, .pauseBtn, .editBtn, .dupBtn, .deleteBtn')) {
+    if ((e.key === ' ' || e.key === 'Enter') && e.target.closest?.('.runBtn, .pauseBtn, .editBtn, .dupBtn, .exportBtn, .deleteBtn')) {
       state.wfPressed = true;
     }
   });

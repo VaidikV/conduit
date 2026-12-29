@@ -231,6 +231,48 @@ function webhookSecretError(secret: unknown): string | null {
   return bad === null ? null : `webhookSecret cannot contain ${bad}`;
 }
 
+// Export filename slug: the workflow name reduced to a safe file
+// name. Accents fold to their base letters, every run of anything
+// else (spaces, slashes, quotes, emoji, CJK) becomes one hyphen, and
+// a name with nothing slug-able left falls back to "workflow". The
+// cap keeps a very long name from producing a filename the
+// filesystem rejects. The result is plain ASCII, so the
+// Content-Disposition header needs no encoding dance.
+function exportSlug(name: string): string {
+  const slug = name
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80)
+    .replace(/-+$/, '');
+  return slug.length > 0 ? slug : 'workflow';
+}
+
+// jsonb returns keys in its own order (steps first), which buries
+// the trigger in an exported file a human may read or hand-edit.
+// Version, trigger, then the rest, steps last: the edit dialog
+// order. Shallow only: nested step config keeps its stored shape.
+function orderedDefinition(definition: unknown): unknown {
+  if (definition === null || typeof definition !== 'object' ||
+      Array.isArray(definition)) {
+    return definition;
+  }
+  const def = definition as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of ['version', 'trigger']) {
+    if (key in def) out[key] = def[key];
+  }
+  for (const key of Object.keys(def)) {
+    if (key !== 'version' && key !== 'trigger' && key !== 'steps') {
+      out[key] = def[key];
+    }
+  }
+  if ('steps' in def) out.steps = def.steps;
+  return out;
+}
+
 const JOB_STATUSES = ['queued', 'claimed', 'running', 'succeeded', 'failed', 'dead', 'cancelled'];
 const JOB_COLUMNS =
   'id, queue, kind, status, attempts, max_attempts, replay_count, payload, claimed_by, created_at, updated_at';
@@ -651,6 +693,48 @@ app.post('/workflows/:id/duplicate', handle(async (req, res) => {
   } finally {
     client.release();
   }
+}));
+
+// Export a workflow (phase 4, item 32): the portable counterpart
+// to duplicate, which stays inside this instance. The envelope is
+// deliberately small: a format version, when it was exported, the
+// name, and the definition. No id (identity belongs to this
+// instance), no webhook secret, no named secrets, no run history,
+// and no schedule state beyond what the definition itself carries,
+// so the file is safe to share, commit, or carry to another
+// instance. The definition exports verbatim, legacy rows included,
+// the duplicate rule: what is stored is what the file says, and
+// import is where validation happens. The response is an
+// attachment with a slugified filename, so a browser saves it as
+// "<name>.conduit.json" instead of rendering it.
+app.get('/workflows/:id/export', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
+  const { rows } = await pool.query(
+    'SELECT name, definition FROM workflows WHERE id = $1',
+    [req.params.id],
+  );
+  if (rows.length === 0) {
+    res.status(404).json({ error: 'workflow not found' });
+    return;
+  }
+  const wf = rows[0] as { name: string; definition: unknown };
+  const envelope = {
+    conduitExportVersion: 1,
+    exportedAt: new Date().toISOString(),
+    name: wf.name,
+    definition: orderedDefinition(wf.definition),
+  };
+  res.set('Content-Type', 'application/json; charset=utf-8');
+  res.set(
+    'Content-Disposition',
+    `attachment; filename="${exportSlug(wf.name)}.conduit.json"`,
+  );
+  res.set('Cache-Control', 'no-store');
+  res.send(`${JSON.stringify(envelope, null, 2)}\n`);
 }));
 
 // Delete a workflow (phase 4, item 31): the lifecycle create,
