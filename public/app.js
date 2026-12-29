@@ -159,6 +159,10 @@ const state = {
   // Workflow ids with an export download in flight, so a double
   // tap cannot save the file twice.
   exporting: new Set(),
+  // Import (phase 4, item 33): importing guards the file picker
+  // flow, importDialog holds the created workflow while its fresh
+  // webhook secret or paused-cron note is on screen.
+  importing: false, importDialog: null,
   // A press down on a workflow row or Run button defers the tick
   // rebuild until release, the run list rule: rebuilding under a
   // finger or a held Space key destroys the pressed element before
@@ -791,6 +795,7 @@ async function rerunRun(runId, btn) {
       state.rerunDialog !== null || state.runDialog !== null ||
       state.runOpening !== null || state.dupDialog !== null ||
       state.editDialog !== null || state.deleteDialog !== null ||
+      state.importDialog !== null ||
       state.wfOpening !== null) return;
   captureActionFocus(runId);
   state.rerunOpening = runId;
@@ -975,7 +980,8 @@ function anyWfDialogOpen() {
   return state.runDialog !== null || state.runOpening !== null ||
     state.rerunDialog !== null || state.rerunOpening !== null ||
     state.dupDialog !== null || state.editDialog !== null ||
-    state.deleteDialog !== null || state.wfOpening !== null;
+    state.deleteDialog !== null || state.importDialog !== null ||
+    state.wfOpening !== null;
 }
 
 async function fetchWorkflowFresh(wfId) {
@@ -1041,6 +1047,104 @@ async function exportWorkflow(wfId) {
   } finally {
     state.exporting.delete(wfId);
   }
+}
+
+// Import (phase 4, item 33) reads a conduit export file and posts
+// it verbatim: re-serializing the parsed object would turn a
+// non-finite number into null before the server's store-as-sent
+// guard could reject it. The parse here is only an early, clear
+// error for a file that is not JSON at all; the server validates
+// the envelope, name, and definition exactly like creation. A
+// rejected file creates nothing and says so inline under the
+// Workflows header. A webhook import shows its fresh secret in a
+// dialog, the duplicate rule, and a cron import gets the same
+// dialog for its paused note, because a schedule that silently
+// does not fire is the surprise import must not spring. A manual
+// import needs neither and lands straight on the new workflow.
+const IMPORT_MAX_BYTES = 1024 * 1024;
+function importFailed(message) {
+  $('importError').textContent = message;
+  // Enable before focusing: focus() on the disabled button the
+  // in-flight import left behind is a no-op, and the error would
+  // land with focus on BODY.
+  $('importBtn').disabled = false;
+  $('importBtn').focus({ preventScroll: true });
+}
+
+async function importFileChosen(file) {
+  if (!file || state.importing) return;
+  state.importing = true;
+  $('importBtn').disabled = true;
+  $('importError').textContent = '';
+  try {
+    if (file.size > IMPORT_MAX_BYTES) {
+      importFailed('That file is over 1 MB. Nothing was imported.');
+      return;
+    }
+    let text;
+    try {
+      const bytes = await file.arrayBuffer();
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      importFailed('That file is not UTF-8 text. Nothing was imported.');
+      return;
+    }
+    try {
+      JSON.parse(text);
+    } catch {
+      importFailed('That file is not valid JSON. Nothing was imported.');
+      return;
+    }
+    let created;
+    try {
+      created = await api('/workflows/import', { method: 'POST', body: text });
+    } catch (err) {
+      // A 400 is the server refusing the file, so nothing was
+      // created and the message can promise that. A lost response
+      // cannot promise it, so it carries the server words alone.
+      importFailed(err.status === 400
+        ? `${err.message}. Nothing was imported.`
+        : err.message);
+      return;
+    }
+    const type = created.definition?.trigger?.type;
+    if (created.webhook_secret || type === 'cron') {
+      state.importDialog = { created };
+      $('importHint').textContent = type === 'cron'
+        ? `${created.name} starts paused, so it cannot double-fire beside the original. Resume it from its row when you are ready.`
+        : `${created.name} gets a fresh webhook secret. Named secrets are not imported.`;
+      $('importSecret').hidden = !created.webhook_secret;
+      if (created.webhook_secret) {
+        $('importWebhookUrl').textContent =
+          `${location.origin}/workflows/${created.id}/trigger`;
+        $('importWebhookSecret').textContent = created.webhook_secret;
+      }
+      $('importDialog').showModal();
+      $('importDoneBtn').focus();
+      return;
+    }
+    await landOnImported(created);
+  } finally {
+    state.importing = false;
+    $('importBtn').disabled = false;
+  }
+}
+
+async function landOnImported(created) {
+  // Land on the import, the duplicate rule: clear filters that
+  // would hide it, select it, and focus the Runs title.
+  clearWfFilter();
+  clearRunStatus();
+  await refreshWorkflows().catch(() => {});
+  await selectWorkflow(created.id).catch(() => {});
+  $('runsTitle').focus({ preventScroll: true });
+}
+
+async function importDialogClosed() {
+  const ctx = state.importDialog;
+  state.importDialog = null;
+  if (!ctx) return;
+  await landOnImported(ctx.created);
 }
 
 async function openDupDialog(wfId) {
@@ -1471,7 +1575,8 @@ async function openRunDialog(wfId) {
   if (state.runDialog !== null || state.runOpening !== null ||
       state.rerunDialog !== null || state.rerunOpening !== null ||
       state.dupDialog !== null || state.editDialog !== null ||
-      state.deleteDialog !== null || state.wfOpening !== null) return;
+      state.deleteDialog !== null || state.importDialog !== null ||
+    state.wfOpening !== null) return;
   state.runOpening = wfId;
   let last = null;
   let loadError = null;
@@ -3133,6 +3238,19 @@ $('deleteDialog').addEventListener('cancel', (e) => {
   if (state.deleteDialog?.submitting) e.preventDefault();
 });
 $('deleteDialog').addEventListener('close', deleteDialogClosed);
+$('importBtn').addEventListener('click', () => {
+  if (anyWfDialogOpen() || state.importing) return;
+  $('importError').textContent = '';
+  // Reset first, so picking the same file again after a failure
+  // still fires change.
+  $('importFile').value = '';
+  $('importFile').click();
+});
+$('importFile').addEventListener('change', (e) => {
+  importFileChosen(e.target.files?.[0] ?? null);
+});
+$('importDoneBtn').addEventListener('click', () => $('importDialog').close());
+$('importDialog').addEventListener('close', importDialogClosed);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
 
 async function tick() {

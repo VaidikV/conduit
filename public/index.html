@@ -141,6 +141,11 @@
   td:first-child { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .col-failed { white-space: nowrap; }
   .wf-filter { display: flex; gap: 8px; margin-bottom: 8px; }
+  /* Workflows header carries Import beside the title, the runs-head
+     shape with a tighter gap to the filter below it. */
+  .workflows-head { margin-bottom: 8px; }
+  #importError:empty { display: none; }
+  #importError { margin: 0 0 8px; }
   .wf-filter input { flex: 1; min-width: 0; margin-bottom: 0; min-height: 44px; }
   .wf-count { color: var(--muted); font-size: 13px; margin: 0; padding: 2px 8px 6px; }
   .runs-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
@@ -457,7 +462,12 @@
 <main>
   <div>
     <section class="card">
-      <h2>Workflows</h2>
+      <div class="runs-head workflows-head">
+        <h2>Workflows</h2>
+        <button class="ghost" id="importBtn">Import</button>
+      </div>
+      <input id="importFile" type="file" accept=".json,application/json" hidden>
+      <p class="error" id="importError" role="alert"></p>
       <div class="wf-filter">
         <input id="wfSearch" type="search" placeholder="Search workflows" autocomplete="off" maxlength="200" aria-label="Search workflows">
         <select id="wfTrigger" class="wf-trigger" aria-label="Filter by trigger">
@@ -614,6 +624,18 @@
   <div class="dialog-actions">
     <button class="ghost" id="deleteCancelBtn">Cancel</button>
     <button class="ghost danger" id="deleteConfirmBtn">Delete</button>
+  </div>
+</dialog>
+<dialog id="importDialog" class="input-dialog" aria-labelledby="importTitle">
+  <h2 id="importTitle">Workflow imported</h2>
+  <p class="hint" id="importHint"></p>
+  <div id="importSecret" class="secret-box" hidden>
+    <strong>Webhook secret, copy it now. It is shown once.</strong>
+    <p>Trigger URL: <code id="importWebhookUrl"></code></p>
+    <p>Secret: <code id="importWebhookSecret"></code></p>
+  </div>
+  <div class="dialog-actions">
+    <button id="importDoneBtn">Done</button>
   </div>
 </dialog>
 <script src="/app.js"></script>

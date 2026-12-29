@@ -65,6 +65,22 @@ function verifyWebhookSignature(
 }
 
 const app = express();
+// Import reads a whole export file, pretty-printed, so it gets a
+// larger body limit than the 100kb default every other route keeps:
+// a definition near the create limit exports past 100kb once the
+// envelope and indentation land, and its round trip must not 413.
+// This parser runs first for the import path only; the global one
+// below sees the body already parsed and skips it.
+app.use(
+  '/workflows/import',
+  express.json({
+    limit: '1mb',
+    strict: false,
+    verify: (req, _res, buf) => {
+      (req as RawBodyRequest).rawBody = buf;
+    },
+  }),
+);
 app.use(
   express.json({
     // strict: false so a scalar JSON body ("hello", 42) is a valid run
@@ -735,6 +751,82 @@ app.get('/workflows/:id/export', handle(async (req, res) => {
   );
   res.set('Cache-Control', 'no-store');
   res.send(`${JSON.stringify(envelope, null, 2)}\n`);
+}));
+
+// Import a workflow (phase 4, item 33): the other half of export.
+// The envelope creates a brand new workflow under a new id, with
+// the name and definition validated exactly as creation validates
+// them, store-as-sent guards included, so a hand-edited file gets
+// the same clear 400s a hand-written create would. Only three
+// fields are read: conduitExportVersion, name, and definition.
+// Everything else in the file is ignored and never stored, secret
+// looking fields included, so credentials cannot ride in through
+// an import: a webhook import gets a fresh generated secret
+// returned once, like create and duplicate, and named secrets
+// must be re-entered. A cron import starts paused, the duplicate
+// rule, so importing a schedule beside the original never
+// double-fires it silently; Resume is one tap. The name is kept
+// as exported: names are not unique here, and the label rules
+// already disambiguate twins.
+app.post('/workflows/import', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
+  const { hasBody, isJson } = bodyEvidence(req);
+  if (hasBody && !isJson) {
+    res.status(400).json({ error: 'import body must be JSON' });
+    return;
+  }
+  const body = hasBody ? req.body : null;
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    res.status(400).json({ error: 'import body must be a conduit export object' });
+    return;
+  }
+  if (body.conduitExportVersion !== 1) {
+    res.status(400).json({
+      error: typeof body.conduitExportVersion === 'number'
+        ? `unsupported conduit export version: ${body.conduitExportVersion} (expected 1)`
+        : 'conduitExportVersion must be 1',
+    });
+    return;
+  }
+  const nameError = workflowNameError(body.name);
+  if (nameError) {
+    res.status(400).json({
+      error: body.name === undefined ? 'name is required' : nameError,
+    });
+    return;
+  }
+  const defStoreError = definitionStoreError(body.definition);
+  if (defStoreError) {
+    res.status(400).json({ error: defStoreError });
+    return;
+  }
+  try {
+    validateDefinition(body.definition);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'invalid definition',
+    });
+    return;
+  }
+  const triggerType = (body.definition as { trigger?: { type?: string } })
+    ?.trigger?.type;
+  const secret = triggerType === 'webhook'
+    ? randomBytes(32).toString('hex')
+    : null;
+  const { rows } = await pool.query(
+    `INSERT INTO workflows (name, definition, webhook_secret, schedule_paused)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, name, definition, schedule_paused, version`,
+    [body.name, JSON.stringify(body.definition), secret, triggerType === 'cron'],
+  );
+  const wf = rows[0] as Record<string, unknown>;
+  res.status(201).json(
+    secret !== null ? { ...wf, webhook_secret: secret } : wf,
+  );
 }));
 
 // Delete a workflow (phase 4, item 31): the lifecycle create,
@@ -2165,7 +2257,7 @@ app.post('/jobs/:id/replay', handle(async (req, res) => {
 // never a dead process. Body-parser errors keep their 400.
 app.use(
   (
-    err: Error & { status?: number },
+    err: Error & { status?: number; type?: string },
     _req: express.Request,
     res: express.Response,
     _next: express.NextFunction,
@@ -2173,7 +2265,13 @@ app.use(
     console.error('[api] request failed', err);
     if (res.headersSent) return;
     const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
-    res.status(status).json({ error: status === 500 ? 'internal error' : err.message });
+    res.status(status).json({
+      error: status === 500
+        ? 'internal error'
+        : err.type === 'entity.too.large'
+          ? 'request body too large'
+          : err.message,
+    });
   },
 );
 
