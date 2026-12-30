@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,6 +65,67 @@ function verifyWebhookSignature(
 }
 
 const app = express();
+
+// Operator auth (phase 4, item 34): the API had no authentication at
+// all, so anyone who could reach the port could create, run, edit,
+// and delete workflows and read run inputs and outputs. Setting
+// CONDUIT_API_TOKEN turns on a shared operator token: every API
+// route then needs Authorization: Bearer <token>. Reads are guarded
+// too, not just mutations, because definitions, run history, and
+// secret names are exactly what an intruder would harvest first.
+// Three exemptions, each deliberate: GET /health stays open for load
+// balancers and uptime checks (it reports only up or down), the
+// webhook trigger keeps its own per-workflow secret and HMAC rule,
+// and the static UI shell serves without a token because it holds no
+// data, the data behind it is what the token guards. Unset or empty
+// means no auth, the local default every existing setup keeps. The
+// comparison hashes both sides first, so timing leaks neither the
+// token length nor a matching prefix. Auth runs before the body
+// parsers, so an unauthenticated 10 MB import body is refused
+// before it is read into memory.
+const API_TOKEN = process.env.CONDUIT_API_TOKEN ?? '';
+// A token no client can present is a silent lockout: header parsing
+// trims surrounding whitespace, non-ASCII bytes never match, and a
+// token past the header size limit gets a 431 before auth runs.
+// Refuse to start instead of serving a permanently locked API.
+if (API_TOKEN !== '' &&
+    (API_TOKEN !== API_TOKEN.trim() || /[^\x20-\x7e]/.test(API_TOKEN) ||
+     API_TOKEN.length > 8192)) {
+  console.error(
+    '[api] CONDUIT_API_TOKEN must be printable ASCII with no leading ' +
+    'or trailing whitespace and at most 8192 characters; refusing to start');
+  process.exit(1);
+}
+const API_TOKEN_HASH = API_TOKEN
+  ? createHash('sha256').update(API_TOKEN).digest()
+  : null;
+const TRIGGER_PATH = /^\/workflows\/[0-9a-f-]{36}\/trigger\/?$/i;
+app.use((req, res, next) => {
+  if (API_TOKEN_HASH === null) {
+    next();
+    return;
+  }
+  const openShell = (req.method === 'GET' || req.method === 'HEAD') &&
+    (req.path === '/' || req.path === '/index.html' || req.path === '/app.js');
+  const openHealth = (req.method === 'GET' || req.method === 'HEAD') &&
+    req.path === '/health';
+  const openTrigger = req.method === 'POST' && TRIGGER_PATH.test(req.path);
+  if (openShell || openHealth || openTrigger) {
+    next();
+    return;
+  }
+  const header = req.header('authorization') ?? '';
+  const match = /^Bearer (.+)$/i.exec(header);
+  const provided = match
+    ? createHash('sha256').update(match[1]).digest()
+    : null;
+  if (provided === null || !timingSafeEqual(provided, API_TOKEN_HASH)) {
+    res.set('WWW-Authenticate', 'Bearer realm="conduit"');
+    res.status(401).json({ error: 'unauthorized' });
+    return;
+  }
+  next();
+});
 // Import reads a whole export file, pretty-printed, so it gets a
 // larger body limit than the 100kb default every other route keeps:
 // a definition near the create limit exports past 100kb once the
@@ -376,6 +437,43 @@ app.get('/workflows', handle(async (req, res) => {
     params,
   );
   res.json(rows);
+}));
+
+// Export every workflow (phase 4, item 35): one bundle file is the
+// backup and migration shape export-one cannot be, because carrying
+// twenty workflows to a new instance one file at a time is where
+// one gets forgotten. Same envelope version, same entry shape as a
+// single export minus the per-file exportedAt: name and definition
+// only, no ids, no secrets, no history, ordered by name so two
+// exports of the same instance diff cleanly. Definitions export
+// verbatim, legacy rows included, the item 32 rule. The filename
+// carries the UTC date, because a backup file named by its day is
+// the one an operator can tell from yesterday's at a glance.
+app.get('/workflows/export-all', handle(async (req, res) => {
+  const unknown = unknownQueryParam(req, []);
+  if (unknown !== null) {
+    res.status(400).json({ error: `unknown query parameter: ${unknown}` });
+    return;
+  }
+  const { rows } = await pool.query(
+    'SELECT name, definition FROM workflows ORDER BY name, id',
+  );
+  const now = new Date();
+  const envelope = {
+    conduitExportVersion: 1,
+    exportedAt: now.toISOString(),
+    workflows: rows.map((row) => {
+      const wf = row as { name: string; definition: unknown };
+      return { name: wf.name, definition: orderedDefinition(wf.definition) };
+    }),
+  };
+  res.set('Content-Type', 'application/json; charset=utf-8');
+  res.set(
+    'Content-Disposition',
+    `attachment; filename="conduit-export-${now.toISOString().slice(0, 10)}.conduit.json"`,
+  );
+  res.set('Cache-Control', 'no-store');
+  res.send(`${JSON.stringify(envelope, null, 2)}\n`);
 }));
 
 app.post('/workflows', handle(async (req, res) => {
@@ -758,6 +856,7 @@ app.get('/workflows/:id/export', handle(async (req, res) => {
   res.send(`${JSON.stringify(envelope, null, 2)}\n`);
 }));
 
+
 // Import a workflow (phase 4, item 33): the other half of export.
 // The envelope creates a brand new workflow under a new id, with
 // the name and definition validated exactly as creation validates
@@ -807,6 +906,94 @@ app.post('/workflows/import', handle(async (req, res) => {
         ? `unsupported conduit export version: ${body.conduitExportVersion} (expected 1)`
         : 'conduitExportVersion must be 1',
     });
+    return;
+  }
+  // Bundle import (phase 4, item 35): the export-all file comes
+  // back through the same door. All or nothing: every entry
+  // validates before any row is written, then one transaction
+  // inserts the lot, because a half-restored backup that reports
+  // success is worse than a refused one. Each entry follows the
+  // single-import rules exactly: name and definition validated like
+  // creation, extra fields ignored and never stored, webhook gets a
+  // fresh secret returned once, cron starts paused. A file carrying
+  // both shapes is refused as ambiguous rather than guessed at.
+  if ('workflows' in body) {
+    if ('name' in body || 'definition' in body) {
+      res.status(400).json({
+        error: 'import file has both a single workflow and a workflows bundle; send one shape',
+      });
+      return;
+    }
+    if (!Array.isArray(body.workflows)) {
+      res.status(400).json({ error: 'workflows must be an array' });
+      return;
+    }
+    if (body.workflows.length === 0) {
+      res.status(400).json({ error: 'workflows bundle is empty, nothing to import' });
+      return;
+    }
+    if (body.workflows.length > 500) {
+      res.status(400).json({ error: 'workflows bundle holds at most 500 workflows' });
+      return;
+    }
+    const entries: Array<{ name: string; definition: unknown }> = [];
+    for (let i = 0; i < body.workflows.length; i++) {
+      const entry = body.workflows[i];
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        res.status(400).json({ error: `workflows[${i}] must be an object with name and definition` });
+        return;
+      }
+      const nameError = workflowNameError(entry.name);
+      if (nameError) {
+        res.status(400).json({
+          error: entry.name === undefined
+            ? `workflows[${i}]: name is required`
+            : `workflows[${i}]: ${nameError}`,
+        });
+        return;
+      }
+      const defStoreError = definitionStoreError(entry.definition);
+      if (defStoreError) {
+        res.status(400).json({ error: `workflows[${i}]: ${defStoreError}` });
+        return;
+      }
+      try {
+        validateDefinition(entry.definition);
+      } catch (err) {
+        res.status(400).json({
+          error: `workflows[${i}]: ${err instanceof Error ? err.message : 'invalid definition'}`,
+        });
+        return;
+      }
+      entries.push({ name: entry.name as string, definition: entry.definition });
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const imported: Array<Record<string, unknown>> = [];
+      for (const entry of entries) {
+        const triggerType = (entry.definition as { trigger?: { type?: string } })
+          ?.trigger?.type;
+        const secret = triggerType === 'webhook'
+          ? randomBytes(32).toString('hex')
+          : null;
+        const { rows } = await client.query(
+          `INSERT INTO workflows (name, definition, webhook_secret, schedule_paused)
+           VALUES ($1, $2, $3, $4)
+           RETURNING id, name, definition, schedule_paused, version`,
+          [entry.name, JSON.stringify(entry.definition), secret, triggerType === 'cron'],
+        );
+        const wf = rows[0] as Record<string, unknown>;
+        imported.push(secret !== null ? { ...wf, webhook_secret: secret } : wf);
+      }
+      await client.query('COMMIT');
+      res.status(201).json({ imported, count: imported.length });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
     return;
   }
   const nameError = workflowNameError(body.name);
