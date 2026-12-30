@@ -25,7 +25,8 @@ A self-hosted workflow automation engine, built from scratch to learn systems en
 - **No double runs.** The scheduler claims each cron tick atomically, so two schedulers never fire the same tick twice, and missed ticks do not backfill.
 - **Run cancellation.** `POST /runs/:id/cancel` stops a queued or running run and every job that belongs to it: queued, wait-parked, and parallel branch jobs never start, an in-flight step aborts within about half a second, and steps that already finished keep their receipts. Cancelled is its own terminal state in metrics, never a failure, and dead jobs of a cancelled run cannot be replayed back to life.
 - **Re-run a finished run.** `POST /runs/:id/rerun` starts a fresh run of the same workflow with the same input, recorded on the run row, using the current definition: fix the workflow, then re-run the exact run that failed. Every step fires again with new idempotency keys, unlike dead-letter replay, which resumes the original run from its ledger. The new run points back at the original (`rerun_of`), and a running run cannot be re-run, cancel it first or wait. When the input itself was the bug, pass `{"input": ...}` to re-run with an edited input instead; the UI confirm shows the original input in an editor, and leaving it untouched re-runs with the exact same input.
-- **A control plane.** The API serves a single-page UI: search and filter workflows by name and trigger, filter runs by status, page back through run history, create one, duplicate it, export it to a file, import one back, edit its name and definition, pause its schedule, run it, watch steps live, cancel a running run, re-run a finished one, and replay dead jobs. A duplicate copies the definition only: a webhook copy gets a fresh secret, named secrets and history stay behind, and a cron copy starts paused so it cannot double-fire. Export downloads the same definition-only shape as a portable JSON file with no id and no secrets, and import creates a new workflow from that file, paused for cron and with a fresh secret for webhook.
+- **A control plane.** The API serves a single-page UI: search and filter workflows by name and trigger, filter runs by status, page back through run history, create one, duplicate it, export it to a file, import one back, edit its name and definition, pause its schedule, run it, watch steps live, cancel a running run, re-run a finished one, and replay dead jobs. A duplicate copies the definition only: a webhook copy gets a fresh secret, named secrets and history stay behind, and a cron copy starts paused so it cannot double-fire. Export downloads the same definition-only shape as a portable JSON file with no id and no secrets, and import creates a new workflow from that file, paused for cron and with a fresh secret for webhook. Export all bundles every workflow into one dated backup file, and importing a bundle restores them all or none.
+- **Operator auth, opt-in.** Set `CONDUIT_API_TOKEN` and every API route needs `Authorization: Bearer <token>`, reads included. Health stays open for uptime checks, webhook triggers keep their own per-workflow secret, and the UI asks for the token in a lock dialog and keeps it in the tab only. Unset, a local instance needs no token, exactly as before.
 
 ![Conduit control plane on phone](docs/screenshots/ui-phone.png)
 
@@ -92,6 +93,8 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 
 ## API cheatsheet
 
+When `CONDUIT_API_TOKEN` is set, every call below except `GET /health` and the webhook trigger needs an `Authorization: Bearer <token>` header.
+
 | Call | What it does |
 | --- | --- |
 | `GET /health` | API and database status |
@@ -99,7 +102,8 @@ For a guided tour, watch the [7 minute narrated walkthrough](docs/walkthrough/co
 | `POST /workflows` | Create a workflow (definition is validated) |
 | `POST /workflows/:id/duplicate` | Clone the definition under a new id (optional `{"name": ...}`, default "<name>-copy" uniquified; webhook clones get a fresh secret shown once, named secrets and history do not copy, cron clones start paused) |
 | `GET /workflows/:id/export` | Download a portable export file (`conduitExportVersion`, `exportedAt`, `name`, `definition`; no id, no secrets, no history) as `<name>.conduit.json` |
-| `POST /workflows/import` | Create a workflow from an export file (name and definition validated like creation; extra fields ignored, never stored; webhook imports get a fresh secret shown once, cron imports start paused; 10 MB body limit) |
+| `GET /workflows/export-all` | Download every workflow as one bundle file (`workflows` array of name and definition, name order) as `conduit-export-<date>.conduit.json` |
+| `POST /workflows/import` | Create a workflow from an export file, or every workflow from an export-all bundle (all or nothing, at most 500, failing entry named; name and definition validated like creation; extra fields ignored, never stored; webhook imports get a fresh secret shown once, cron imports start paused; 10 MB body limit) |
 | `PATCH /workflows/:id` | Update name, definition, webhook secret, or `schedulePaused` (definition is validated; a stored secret is never returned, only a newly set one; pausing stops cron ticks, resuming skips missed ones) |
 | `DELETE /workflows/:id` | Delete the workflow with its runs, secrets, jobs, and dead letters (409 while a run is active; optional `?expectedVersion=` conflicts if it changed since it was loaded) |
 | `POST /workflows/:id/run` | Start a manual run, returns `runId` (the JSON body is the run input, whole; no body is `{}`; unknown query parameters and non-JSON bodies are a 400) |
