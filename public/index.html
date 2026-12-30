@@ -114,7 +114,7 @@
   /* One subtle focus ring, keyboard only: a tap must not leave a
      thick browser-default outline that reads as an error state. */
   button:focus:not(:focus-visible) { outline: none; }
-  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
   /* The destructive confirm is solid, never pale enough to read as
      disabled; the row Delete stays subtle. */
   #deleteConfirmBtn { background: var(--red); color: #fff; border-color: var(--red); }
@@ -143,7 +143,11 @@
   .wf-filter { display: flex; gap: 8px; margin-bottom: 8px; }
   /* Workflows header carries Import beside the title, the runs-head
      shape with a tighter gap to the filter below it. */
-  .workflows-head { margin-bottom: 8px; }
+  .workflows-head { margin-bottom: 8px; flex-wrap: wrap; }
+  .workflows-head h2 { flex: 1; }
+  /* Bundle import secrets stack, one box per webhook workflow. */
+  #importBundleList .secret-box { margin-top: 8px; }
+  #importBundleList:empty { display: none; }
   #importError:empty { display: none; }
   #importError { margin: 0 0 8px; }
   .wf-filter input { flex: 1; min-width: 0; margin-bottom: 0; min-height: 44px; }
@@ -254,8 +258,21 @@
   textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; min-height: 180px; resize: vertical; }
   .error { color: var(--red); font-size: 13px; margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; }
   .secret-box { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); font-size: 13px; }
-  .secret-box p { margin: 8px 0 0; word-break: break-all; }
-  .secret-box code { font-size: 12px; }
+  .secret-box p { margin: 8px 0 0; }
+  /* URL and secret each read as one clean block, never wrapping
+     mid-word against the label beside them. */
+  .secret-box code {
+    display: block; margin-top: 4px; padding: 8px;
+    background: #f5f5f7; border-radius: 8px;
+    font-size: 12px; word-break: break-all; overflow-wrap: anywhere;
+  }
+  .secret-box .copy-row { display: flex; gap: 8px; margin-top: 8px; }
+  .secret-box .copy-row button { flex: 1; }
+  #lockDialog { width: min(420px, calc(100vw - 24px)); }
+  #lockDialog input { margin-bottom: 0; }
+  /* Locked means blank: no half-loaded app behind the dialog. */
+  body.locked main { visibility: hidden; }
+  #lockDialog .dialog-actions { margin-top: 8px; }
   .empty { color: var(--muted); font-size: 14px; padding: 8px; }
   .hint { color: var(--muted); font-size: 13px; margin: 0 0 10px; padding: 0; }
   .hint .mono { white-space: nowrap; }
@@ -349,8 +366,9 @@
     text-decoration: none;
   }
   button.metric-link.metric-failed { color: var(--red); font-weight: 600; text-decoration-color: #f3c2c6; }
-  button.metric-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  button.metric-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; border-radius: 4px; }
   .runs-head h2:focus { outline: none; }
+  #importTitle:focus { outline: none; }
   /* Landing scroll stops below the sticky page header, not under it. */
   #runsCard { scroll-margin-top: 74px; }
   .table-wrap { overflow-x: auto; }
@@ -457,6 +475,7 @@
 <body>
 <header>
   <h1>Conduit</h1>
+  <button class="ghost" id="lockBtn" hidden>Lock</button>
   <span class="health"><span class="dot" id="healthDot"></span><span id="healthText">checking</span></span>
 </header>
 <main>
@@ -464,6 +483,7 @@
     <section class="card">
       <div class="runs-head workflows-head">
         <h2>Workflows</h2>
+        <button class="ghost" id="exportAllBtn">Export all</button>
         <button class="ghost" id="importBtn">Import</button>
       </div>
       <input id="importFile" type="file" accept=".json,application/json" hidden>
@@ -490,6 +510,10 @@
         <strong>Webhook secret, copy it now. It is shown once.</strong>
         <p>Trigger URL: <code id="webhookUrl"></code></p>
         <p>Secret: <code id="webhookSecret"></code></p>
+        <div class="copy-row">
+          <button class="ghost" data-copy-target="webhookUrl">Copy URL</button>
+          <button class="ghost" data-copy-target="webhookSecret">Copy secret</button>
+        </div>
       </div>
     </section>
     <section class="card">
@@ -586,6 +610,10 @@
       <strong>Webhook secret, copy it now. It is shown once.</strong>
       <p>Trigger URL: <code id="dupWebhookUrl"></code></p>
       <p>Secret: <code id="dupWebhookSecret"></code></p>
+        <div class="copy-row">
+          <button class="ghost" data-copy-target="dupWebhookUrl">Copy URL</button>
+          <button class="ghost" data-copy-target="dupWebhookSecret">Copy secret</button>
+        </div>
     </div>
     <div class="dialog-actions">
       <button id="dupDoneBtn">Done</button>
@@ -611,6 +639,10 @@
       <strong>Webhook secret, copy it now. It is shown once.</strong>
       <p>Trigger URL: <code id="editWebhookUrl"></code></p>
       <p>Secret: <code id="editWebhookSecret"></code></p>
+        <div class="copy-row">
+          <button class="ghost" data-copy-target="editWebhookUrl">Copy URL</button>
+          <button class="ghost" data-copy-target="editWebhookSecret">Copy secret</button>
+        </div>
     </div>
     <div class="dialog-actions">
       <button id="editDoneBtn">Done</button>
@@ -627,15 +659,30 @@
   </div>
 </dialog>
 <dialog id="importDialog" class="input-dialog" aria-labelledby="importTitle">
-  <h2 id="importTitle">Workflow imported</h2>
+  <h2 id="importTitle" tabindex="-1">Workflow imported</h2>
   <p class="hint" id="importHint"></p>
   <div id="importSecret" class="secret-box" hidden>
     <strong>Webhook secret, copy it now. It is shown once.</strong>
     <p>Trigger URL: <code id="importWebhookUrl"></code></p>
     <p>Secret: <code id="importWebhookSecret"></code></p>
+        <div class="copy-row">
+          <button class="ghost" data-copy-target="importWebhookUrl">Copy URL</button>
+          <button class="ghost" data-copy-target="importWebhookSecret">Copy secret</button>
+        </div>
   </div>
+  <div id="importBundleList"></div>
   <div class="dialog-actions">
     <button id="importDoneBtn">Done</button>
+  </div>
+</dialog>
+<dialog id="lockDialog" class="input-dialog" closedby="none" aria-labelledby="lockTitle">
+  <h2 id="lockTitle">Locked</h2>
+  <p class="hint">This Conduit asks for an operator token. It stays in this tab only and is gone when the tab closes.</p>
+  <label for="lockToken">Operator token</label>
+  <input id="lockToken" type="password" autocomplete="current-password">
+  <p class="error dialog-error" id="lockError" role="alert"></p>
+  <div class="dialog-actions">
+    <button id="lockConfirmBtn">Unlock</button>
   </div>
 </dialog>
 <script src="/app.js"></script>

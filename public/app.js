@@ -163,6 +163,12 @@ const state = {
   // flow, importDialog holds the created workflow while its fresh
   // webhook secret or paused-cron note is on screen.
   importing: false, importDialog: null, importHeld: null,
+  exportingAll: false, creating: false,
+  // Operator token (phase 4, item 34): sessionStorage only, so it
+  // survives a reload in this tab and dies with the tab. authKnown
+  // turns true once the server asks for a token or one is stored,
+  // which is when the Lock button earns its place in the header.
+  apiToken: null, authKnown: false, lockChecking: false, locked: false,
   // A press down on a workflow row or Run button defers the tick
   // rebuild until release, the run list rule: rebuilding under a
   // finger or a held Space key destroys the pressed element before
@@ -194,12 +200,134 @@ const EXAMPLE_DEF = {
   ],
 };
 
+// Operator token (phase 4, item 34). The server only asks when
+// CONDUIT_API_TOKEN is set; until a 401 says so, the UI sends no
+// header and shows no Lock button, so a local instance looks exactly
+// as it did before auth existed. A 401 from any call opens the lock
+// dialog, deferred while another dialog is open because the tick
+// retries every five seconds and stacking modals loses focus. The
+// candidate token is verified against the API before it is stored,
+// so a wrong token never sits in storage failing every tick.
+const API_TOKEN_KEY = 'conduit.apiToken';
+function loadApiToken() {
+  try {
+    return sessionStorage.getItem(API_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+function storeApiToken(token) {
+  try {
+    if (token) sessionStorage.setItem(API_TOKEN_KEY, token);
+    else sessionStorage.removeItem(API_TOKEN_KEY);
+  } catch { /* storage denied: the session token still works */ }
+}
+function authHeaders() {
+  return state.apiToken
+    ? { authorization: `Bearer ${state.apiToken}` }
+    : {};
+}
+function noteAuthKnown() {
+  state.authKnown = true;
+  // While the lock dialog is open the Lock button makes no sense.
+  $('lockBtn').hidden = $('lockDialog').open;
+}
+function noteUnauthorized() {
+  noteAuthKnown();
+  state.locked = true;
+  if ($('lockDialog').open || anyWfDialogOpen()) return;
+  // Clean background: a locked page shows no rows, no Loading, and
+  // no load errors behind the dialog. The tick stays quiet while
+  // locked, and unlocking refills everything.
+  $('lockBtn').hidden = true;
+  for (const id of ['workflowList', 'deadList', 'metricsList', 'runList']) {
+    $(id).innerHTML = '';
+  }
+  $('detailCard').hidden = true;
+  $('secretsCard').hidden = true;
+  $('webhookSecretBox').hidden = true;
+  $('webhookUrl').textContent = '';
+  $('webhookSecret').textContent = '';
+  $('importError').textContent = '';
+  $('createError').textContent = '';
+  $('secretError').textContent = '';
+  document.body.classList.add('locked');
+  state.deadHtml = null;
+  state.runHtml = null;
+  state.metricsRowsKey = null;
+  $('lockError').textContent = '';
+  $('lockDialog').showModal();
+  $('lockToken').focus();
+}
+function syncLockBtn() {
+  // Lock reloads the page, so it must not fire while a request
+  // whose response carries shown-once secrets is in flight.
+  $('lockBtn').disabled = state.importing || state.exportingAll ||
+    state.creating || state.exporting.size > 0;
+}
+async function confirmLock() {
+  if (state.lockChecking) return;
+  // Copy-paste whitespace is the common shape, so trim before
+  // checking. A token with non-ASCII characters can never match a
+  // header the server accepts, so name that instead of a network
+  // error from the fetch header encoding.
+  const candidate = $('lockToken').value.trim();
+  if (!candidate) {
+    $('lockError').textContent = 'Enter the operator token.';
+    $('lockToken').focus();
+    return;
+  }
+  if (/[^\x20-\x7e]/.test(candidate)) {
+    $('lockError').textContent = 'That token was not accepted. Try again.';
+    $('lockToken').select();
+    return;
+  }
+  state.lockChecking = true;
+  $('lockConfirmBtn').disabled = true;
+  try {
+    const res = await fetch('/workflows', {
+      headers: { authorization: `Bearer ${candidate}` },
+    });
+    if (res.status === 401) {
+      $('lockError').textContent = 'That token was not accepted. Try again.';
+      $('lockToken').select();
+      return;
+    }
+    if (!res.ok) {
+      $('lockError').textContent = `Could not check the token (request failed: ${res.status}).`;
+      return;
+    }
+    state.apiToken = candidate;
+    storeApiToken(candidate);
+    state.locked = false;
+    document.body.classList.remove('locked');
+    noteAuthKnown();
+    $('lockBtn').hidden = false;
+    $('lockToken').value = '';
+    $('lockError').textContent = '';
+    // Errors the stale token caused no longer apply.
+    $('importError').textContent = '';
+    $('createError').textContent = '';
+    $('secretError').textContent = '';
+    $('lockDialog').close();
+    tick();
+  } catch {
+    $('lockError').textContent = 'Could not reach the API to check the token.';
+  } finally {
+    state.lockChecking = false;
+    $('lockConfirmBtn').disabled = false;
+  }
+}
 async function api(path, opts) {
   const res = await fetch(path, {
     ...opts,
-    headers: { 'content-type': 'application/json', ...(opts?.headers ?? {}) },
+    headers: {
+      'content-type': 'application/json', ...authHeaders(),
+      ...(opts?.headers ?? {}),
+    },
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) noteUnauthorized();
   if (!res.ok) {
     const err = new Error(data.error || `request failed: ${res.status}`);
     err.status = res.status;
@@ -211,8 +339,11 @@ async function api(path, opts) {
 // Like api(), but also returns the X-Next-Cursor header: paged list
 // bodies are bare arrays, and whether older rows exist rides the header.
 async function apiPage(path) {
-  const res = await fetch(path, { headers: { 'content-type': 'application/json' } });
+  const res = await fetch(path, {
+    headers: { 'content-type': 'application/json', ...authHeaders() },
+  });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) noteUnauthorized();
   if (!res.ok) {
     const err = new Error(data.error || `request failed: ${res.status}`);
     err.status = res.status;
@@ -599,7 +730,8 @@ async function refreshSecrets() {
   try {
     secrets = await api(`/workflows/${wfId}/secrets`);
   } catch (err) {
-    if (seq === state.secretSeq && state.selectedWf === wfId) {
+    if (err.status !== 401 && seq === state.secretSeq &&
+        state.selectedWf === wfId) {
       $('secretError').textContent = err.message;
     }
     throw err;
@@ -626,7 +758,7 @@ async function refreshSecrets() {
       } catch (err) {
         // A slow delete failing after a switch must not error under
         // the workflow now selected.
-        if (state.selectedWf === wfId) $('secretError').textContent = err.message;
+        if (err.status !== 401 && state.selectedWf === wfId) $('secretError').textContent = err.message;
         btn.disabled = false;
       }
     });
@@ -654,7 +786,7 @@ async function saveSecret() {
     if ($('secretValue').value === value) $('secretValue').value = '';
     await refreshSecrets();
   } catch (err) {
-    if (state.selectedWf === wfId) $('secretError').textContent = err.message;
+    if (err.status !== 401 && state.selectedWf === wfId) $('secretError').textContent = err.message;
   }
 }
 
@@ -983,7 +1115,7 @@ function anyWfDialogOpen() {
     state.rerunDialog !== null || state.rerunOpening !== null ||
     state.dupDialog !== null || state.editDialog !== null ||
     state.deleteDialog !== null || state.importDialog !== null ||
-    state.wfOpening !== null;
+    state.wfOpening !== null || $('lockDialog').open;
 }
 
 async function fetchWorkflowFresh(wfId) {
@@ -1012,10 +1144,12 @@ function landOnRowButton(cls, wfId) {
 async function exportWorkflow(wfId) {
   if (anyWfDialogOpen() || state.exporting.has(wfId)) return;
   state.exporting.add(wfId);
+  syncLockBtn();
   try {
     const res = await fetch(`/workflows/${wfId}/export`, {
-      headers: { accept: 'application/json' },
+      headers: { accept: 'application/json', ...authHeaders() },
     });
+    if (res.status === 401) noteUnauthorized();
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       const err = new Error(data.error || `request failed: ${res.status}`);
@@ -1037,7 +1171,9 @@ async function exportWorkflow(wfId) {
     // a few seconds is past every save dialog's decision point.
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   } catch (err) {
-    if (err.status === 404) {
+    if (err.status === 401) {
+      // The lock dialog is the report; an alert over it is noise.
+    } else if (err.status === 404) {
       forgetWorkflow(wfId);
       alert('workflow not found');
       refreshWorkflows().catch(() => {});
@@ -1048,6 +1184,53 @@ async function exportWorkflow(wfId) {
     }
   } finally {
     state.exporting.delete(wfId);
+    syncLockBtn();
+  }
+}
+
+// Export all (phase 4, item 35) downloads the bundle file: every
+// workflow's name and definition in one dated file, the backup an
+// operator carries to a new instance. Same blob download as export
+// one, so a failure reports here instead of navigating away.
+async function exportAllWorkflows() {
+  if (anyWfDialogOpen() || state.exportingAll) return;
+  state.exportingAll = true;
+  syncLockBtn();
+  $('exportAllBtn').disabled = true;
+  $('importError').textContent = '';
+  try {
+    const res = await fetch('/workflows/export-all', {
+      headers: { accept: 'application/json', ...authHeaders() },
+    });
+    if (res.status === 401) noteUnauthorized();
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const err = new Error(data.error || `request failed: ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('content-disposition') ?? '';
+    const filename = disposition.match(/filename="([^"]+)"/)?.[1] ??
+      'conduit-export.conduit.json';
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch (err) {
+    if (err.status !== 401) {
+      $('importError').textContent = `Export failed: ${err.message}`;
+      $('exportAllBtn').focus({ preventScroll: true });
+    }
+    $('exportAllBtn').disabled = false;
+  } finally {
+    state.exportingAll = false;
+    syncLockBtn();
+    $('exportAllBtn').disabled = false;
   }
 }
 
@@ -1092,6 +1275,7 @@ function importFailed(message) {
 async function importFileChosen(file) {
   if (!file || state.importing || state.importHeld !== null) return;
   state.importing = true;
+  syncLockBtn();
   $('importBtn').disabled = true;
   $('importError').textContent = '';
   try {
@@ -1117,6 +1301,7 @@ async function importFileChosen(file) {
     try {
       created = await api('/workflows/import', { method: 'POST', body: text });
     } catch (err) {
+      if (err.status === 401) return;
       // A 400 is the server refusing the file, so nothing was
       // created and the message can promise that. A lost response
       // cannot promise it, so it carries the server words alone.
@@ -1128,6 +1313,7 @@ async function importFileChosen(file) {
     showImportResult(created);
   } finally {
     state.importing = false;
+    syncLockBtn();
     $('importBtn').disabled = false;
   }
 }
@@ -1137,6 +1323,66 @@ function showImportResult(created) {
     state.importHeld = { created };
     return;
   }
+  // A bundle import (item 35) always gets the summary dialog: the
+  // count is the confirmation, paused cron names say what will not
+  // fire yet, and each fresh webhook secret is shown once in its
+  // own box. Done lands on the first imported workflow.
+  if (Array.isArray(created.imported)) {
+    const imported = created.imported;
+    state.importDialog = { created: imported[0] };
+    $('importTitle').textContent = 'Workflows imported';
+    const paused = imported.filter((w) => w.schedule_paused);
+    const hooks = imported.filter((w) => w.webhook_secret);
+    $('importHint').textContent =
+      `Imported ${imported.length} workflow${imported.length === 1 ? '' : 's'}.` +
+      (paused.length
+        ? ` Cron starts paused: ${paused.map((w) => w.name).join(', ')}. Resume from the row when ready.`
+        : '') +
+      (hooks.length
+        ? ' Webhook secrets below are shown once. Named secrets are not imported.'
+        : ' Named secrets are not imported.');
+    $('importSecret').hidden = true;
+    $('importWebhookUrl').textContent = '';
+    $('importWebhookSecret').textContent = '';
+    const list = $('importBundleList');
+    list.textContent = '';
+    for (const wf of hooks) {
+      const box = document.createElement('div');
+      box.className = 'secret-box';
+      const title = document.createElement('strong');
+      title.textContent = `${wf.name}: webhook secret, copy it now.`;
+      const urlLine = document.createElement('p');
+      urlLine.textContent = 'Trigger URL: ';
+      const urlCode = document.createElement('code');
+      urlCode.textContent = `${location.origin}/workflows/${wf.id}/trigger`;
+      urlLine.appendChild(urlCode);
+      const secretLine = document.createElement('p');
+      secretLine.textContent = 'Secret: ';
+      const secretCode = document.createElement('code');
+      secretCode.textContent = wf.webhook_secret;
+      secretLine.appendChild(secretCode);
+      const copyRow = document.createElement('div');
+      copyRow.className = 'copy-row';
+      for (const [label, code] of [['Copy URL', urlCode], ['Copy secret', secretCode]]) {
+        const btn = document.createElement('button');
+        btn.className = 'ghost';
+        btn.textContent = label;
+        btn.addEventListener('click', () => copyText(btn, code.textContent));
+        copyRow.appendChild(btn);
+      }
+      box.append(title, urlLine, secretLine, copyRow);
+      list.appendChild(box);
+    }
+    $('importDialog').showModal();
+    // Focus the title, not Done: with many secrets Done sits at
+    // the bottom, and focusing it scrolls the shown-once secrets
+    // offscreen where one Enter dismisses them unseen.
+    $('importDialog').scrollTop = 0;
+    $('importTitle').focus({ preventScroll: true });
+    return;
+  }
+  $('importTitle').textContent = 'Workflow imported';
+  $('importBundleList').textContent = '';
   const type = created.definition?.trigger?.type;
   if (created.webhook_secret || type === 'cron') {
     state.importDialog = { created };
@@ -1189,6 +1435,7 @@ async function importDialogClosed() {
   // with the dialog, not at the next import.
   $('importWebhookUrl').textContent = '';
   $('importWebhookSecret').textContent = '';
+  $('importBundleList').textContent = '';
   if (ctx) await landOnImported(ctx.created);
   surfaceHeldImport();
 }
@@ -2997,6 +3244,17 @@ function clearWfFilter() {
 }
 
 async function createWorkflow() {
+  if (state.creating) return;
+  state.creating = true;
+  syncLockBtn();
+  try {
+    await createWorkflowInner();
+  } finally {
+    state.creating = false;
+    syncLockBtn();
+  }
+}
+async function createWorkflowInner() {
   const name = $('wfName').value.trim();
   $('createError').textContent = '';
   let definition;
@@ -3028,7 +3286,7 @@ async function createWorkflow() {
     await refreshWorkflows();
     selectWorkflow(wf.id);
   } catch (err) {
-    $('createError').textContent = err.message;
+    if (err.status !== 401) $('createError').textContent = err.message;
   }
 }
 
@@ -3323,6 +3581,56 @@ $('importFile').addEventListener('change', (e) => {
   importFileChosen(e.target.files?.[0] ?? null);
 });
 $('importDoneBtn').addEventListener('click', () => $('importDialog').close());
+$('exportAllBtn').addEventListener('click', exportAllWorkflows);
+async function copyText(btn, text) {
+  // The resting label lives in the dataset: a second click inside
+  // the feedback window must not capture "Copied" as the original.
+  if (!btn.dataset.copyLabel) btn.dataset.copyLabel = btn.textContent;
+  clearTimeout(btn._copyTimer);
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = 'Copied';
+  } catch {
+    btn.textContent = 'Copy failed';
+  }
+  btn._copyTimer = setTimeout(() => {
+    btn.textContent = btn.dataset.copyLabel;
+  }, 1500);
+}
+document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+  btn.addEventListener('click', () =>
+    copyText(btn, $(btn.dataset.copyTarget).textContent));
+});
+$('lockConfirmBtn').addEventListener('click', confirmLock);
+$('lockToken').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') confirmLock();
+});
+// Esc must not dismiss the lock: the data behind it needs the token,
+// and closing the tab is the way out without one.
+$('lockDialog').addEventListener('cancel', (e) => e.preventDefault());
+$('lockDialog').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') e.preventDefault();
+});
+// Shown-once secret screens: Esc must not dismiss them unseen. The
+// form screens keep Esc as cancel; only the secret state blocks it.
+$('importDialog').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') e.preventDefault();
+});
+$('dupDialog').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('dupSecret').hidden) e.preventDefault();
+});
+$('editDialog').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('editSecret').hidden) e.preventDefault();
+});
+$('lockBtn').addEventListener('click', () => {
+  // Reload rather than hide: the lists on screen are the data the
+  // token guards, and a fresh shell holds none of it.
+  state.apiToken = null;
+  storeApiToken(null);
+  location.reload();
+});
+state.apiToken = loadApiToken();
+if (state.apiToken) noteAuthKnown();
 $('importDialog').addEventListener('close', importDialogClosed);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
 
@@ -3331,9 +3639,22 @@ async function tick() {
   // surfaces here instead of stranding behind the held guard.
   surfaceHeldImport();
   await refreshHealth();
+  if (state.locked) {
+    // A 401 deferred behind another dialog still needs its lock
+    // dialog once that dialog closes; noteUnauthorized no-ops
+    // while one is open, so this retries on the tick.
+    noteUnauthorized();
+    return;
+  }
+  // Each refresh can be the one that discovers the 401; stop the
+  // tick there so later refreshes do not render load errors into
+  // the background the lock just cleared.
   await refreshWorkflows().catch(() => {});
+  if (state.locked) return;
   await refreshRuns().catch(() => {});
+  if (state.locked) return;
   await refreshDead().catch(() => {});
+  if (state.locked) return;
   await refreshMetrics().catch(() => {});
   if (state.selectedRun) {
     const status = await refreshRunDetail().catch(() => null);
