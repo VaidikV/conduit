@@ -68,13 +68,15 @@ const app = express();
 // Import reads a whole export file, pretty-printed, so it gets a
 // larger body limit than the 100kb default every other route keeps:
 // a definition near the create limit exports past 100kb once the
-// envelope and indentation land, and its round trip must not 413.
+// envelope and indentation land, and a large stored definition
+// pretty-prints to megabytes. Its round trip must not 413, so the
+// cap sits at 10 MB, far past any hand-written workflow.
 // This parser runs first for the import path only; the global one
 // below sees the body already parsed and skips it.
 app.use(
   '/workflows/import',
   express.json({
-    limit: '1mb',
+    limit: '10mb',
     strict: false,
     verify: (req, _res, buf) => {
       (req as RawBodyRequest).rawBody = buf;
@@ -276,17 +278,20 @@ function orderedDefinition(definition: unknown): unknown {
     return definition;
   }
   const def = definition as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
+  // fromEntries, not assignment: a stored "__proto__" field must
+  // survive as data, where out[key] = value would set the
+  // prototype and silently drop the field from the export.
+  const entries: Array<[string, unknown]> = [];
   for (const key of ['version', 'trigger']) {
-    if (key in def) out[key] = def[key];
+    if (key in def) entries.push([key, def[key]]);
   }
   for (const key of Object.keys(def)) {
     if (key !== 'version' && key !== 'trigger' && key !== 'steps') {
-      out[key] = def[key];
+      entries.push([key, def[key]]);
     }
   }
-  if ('steps' in def) out.steps = def.steps;
-  return out;
+  if ('steps' in def) entries.push(['steps', def.steps]);
+  return Object.fromEntries(entries);
 }
 
 const JOB_STATUSES = ['queued', 'claimed', 'running', 'succeeded', 'failed', 'dead', 'cancelled'];
@@ -778,6 +783,18 @@ app.post('/workflows/import', handle(async (req, res) => {
   if (hasBody && !isJson) {
     res.status(400).json({ error: 'import body must be JSON' });
     return;
+  }
+  // The JSON parser decodes bytes lossily, so invalid UTF-8 would
+  // import with replacement characters baked into names and steps.
+  // An export file is UTF-8 text; refuse anything else whole.
+  const rawBody = (req as RawBodyRequest).rawBody;
+  if (rawBody !== undefined) {
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(rawBody);
+    } catch {
+      res.status(400).json({ error: 'import body must be valid UTF-8 JSON' });
+      return;
+    }
   }
   const body = hasBody ? req.body : null;
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {

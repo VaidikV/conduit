@@ -162,7 +162,7 @@ const state = {
   // Import (phase 4, item 33): importing guards the file picker
   // flow, importDialog holds the created workflow while its fresh
   // webhook secret or paused-cron note is on screen.
-  importing: false, importDialog: null,
+  importing: false, importDialog: null, importHeld: null,
   // A press down on a workflow row or Run button defers the tick
   // rebuild until release, the run list rule: rebuilding under a
   // finger or a held Space key destroys the pressed element before
@@ -809,11 +809,13 @@ async function rerunRun(runId, btn) {
   }
   if (!run) {
     clearActionFocus(runId, 'rerunBtn', 'rerunRunBtn');
+    surfaceHeldImport();
     return;
   }
   if (run.status === 'running') {
     alert('run is still running, cancel it or wait for it to finish before re-running');
     clearActionFocus(runId, 'rerunBtn', 'rerunRunBtn');
+    surfaceHeldImport();
     return;
   }
   const input = Object.prototype.hasOwnProperty.call(run, 'input') ? run.input : {};
@@ -1061,8 +1063,24 @@ async function exportWorkflow(wfId) {
 // dialog for its paused note, because a schedule that silently
 // does not fire is the surprise import must not spring. A manual
 // import needs neither and lands straight on the new workflow.
-const IMPORT_MAX_BYTES = 1024 * 1024;
+const IMPORT_MAX_BYTES = 10 * 1024 * 1024;
+// An import can finish while another dialog is open: the operator
+// picked a file, then opened Edit while the request was in flight.
+// Stacking a second modal, or focusing an error behind the first,
+// loses the result. The result or error is held and surfaced when
+// the open dialog closes, the one-dialog rule applied to timing.
+function surfaceHeldImport() {
+  if (state.importHeld === null || anyWfDialogOpen()) return;
+  const held = state.importHeld;
+  state.importHeld = null;
+  if (held.error) importFailed(held.error);
+  else showImportResult(held.created);
+}
 function importFailed(message) {
+  if (anyWfDialogOpen()) {
+    state.importHeld = { error: message };
+    return;
+  }
   $('importError').textContent = message;
   // Enable before focusing: focus() on the disabled button the
   // in-flight import left behind is a no-op, and the error would
@@ -1072,13 +1090,13 @@ function importFailed(message) {
 }
 
 async function importFileChosen(file) {
-  if (!file || state.importing) return;
+  if (!file || state.importing || state.importHeld !== null) return;
   state.importing = true;
   $('importBtn').disabled = true;
   $('importError').textContent = '';
   try {
     if (file.size > IMPORT_MAX_BYTES) {
-      importFailed('That file is over 1 MB. Nothing was imported.');
+      importFailed('That file is over 10 MB. Nothing was imported.');
       return;
     }
     let text;
@@ -1107,35 +1125,59 @@ async function importFileChosen(file) {
         : err.message);
       return;
     }
-    const type = created.definition?.trigger?.type;
-    if (created.webhook_secret || type === 'cron') {
-      state.importDialog = { created };
-      $('importHint').textContent = type === 'cron'
-        ? `${created.name} starts paused, so it cannot double-fire beside the original. Resume it from its row when you are ready.`
-        : `${created.name} gets a fresh webhook secret. Named secrets are not imported.`;
-      $('importSecret').hidden = !created.webhook_secret;
-      if (created.webhook_secret) {
-        $('importWebhookUrl').textContent =
-          `${location.origin}/workflows/${created.id}/trigger`;
-        $('importWebhookSecret').textContent = created.webhook_secret;
-      }
-      $('importDialog').showModal();
-      $('importDoneBtn').focus();
-      return;
-    }
-    await landOnImported(created);
+    showImportResult(created);
   } finally {
     state.importing = false;
     $('importBtn').disabled = false;
   }
 }
 
+function showImportResult(created) {
+  if (anyWfDialogOpen()) {
+    state.importHeld = { created };
+    return;
+  }
+  const type = created.definition?.trigger?.type;
+  if (created.webhook_secret || type === 'cron') {
+    state.importDialog = { created };
+    $('importHint').textContent = type === 'cron'
+      ? `${created.name} starts paused, so it cannot double-fire beside the original. Resume it from its row when you are ready.`
+      : `${created.name} gets a fresh webhook secret. Named secrets are not imported.`;
+    $('importSecret').hidden = !created.webhook_secret;
+    // Clear any previous secret first: a cron dialog must not
+    // carry the last webhook secret in its hidden DOM.
+    $('importWebhookUrl').textContent = '';
+    $('importWebhookSecret').textContent = '';
+    if (created.webhook_secret) {
+      $('importWebhookUrl').textContent =
+        `${location.origin}/workflows/${created.id}/trigger`;
+      $('importWebhookSecret').textContent = created.webhook_secret;
+    }
+    $('importDialog').showModal();
+    $('importDoneBtn').focus();
+    return;
+  }
+  landOnImported(created).catch(() => {});
+}
+
 async function landOnImported(created) {
   // Land on the import, the duplicate rule: clear filters that
-  // would hide it, select it, and focus the Runs title.
+  // would hide it, select it, and focus the Runs title. A refresh
+  // that fails here must not leave a stale title pretending the
+  // import is selected: name the failure where import errors go.
   clearWfFilter();
   clearRunStatus();
-  await refreshWorkflows().catch(() => {});
+  let landed = false;
+  try {
+    await refreshWorkflows();
+    landed = state.workflows.some((w) => w.id === created.id);
+  } catch { /* landed stays false */ }
+  if (!landed) {
+    $('importError').textContent =
+      `Imported ${created.name}, but the list could not refresh. Refresh the page to see it.`;
+    $('importBtn').focus({ preventScroll: true });
+    return;
+  }
   await selectWorkflow(created.id).catch(() => {});
   $('runsTitle').focus({ preventScroll: true });
 }
@@ -1143,8 +1185,12 @@ async function landOnImported(created) {
 async function importDialogClosed() {
   const ctx = state.importDialog;
   state.importDialog = null;
-  if (!ctx) return;
-  await landOnImported(ctx.created);
+  // Shown once means gone after Done: the secret leaves the DOM
+  // with the dialog, not at the next import.
+  $('importWebhookUrl').textContent = '';
+  $('importWebhookSecret').textContent = '';
+  if (ctx) await landOnImported(ctx.created);
+  surfaceHeldImport();
 }
 
 async function openDupDialog(wfId) {
@@ -1160,13 +1206,14 @@ async function openDupDialog(wfId) {
   } finally {
     state.wfOpening = null;
   }
-  if (failed) return;
+  if (failed) { surfaceHeldImport(); return; }
   if (!wf) {
     forgetWorkflow(wfId);
     alert('workflow not found');
     refreshWorkflows().catch(() => {});
     refreshDead(true).catch(() => {});
     refreshMetrics().catch(() => {});
+    surfaceHeldImport();
     return;
   }
   if (anyWfDialogOpen()) return;
@@ -1242,6 +1289,9 @@ async function confirmDup() {
 async function dupDialogClosed() {
   const ctx = state.dupDialog;
   state.dupDialog = null;
+  // Shown once means gone after Done, the import dialog rule.
+  $('dupWebhookUrl').textContent = '';
+  $('dupWebhookSecret').textContent = '';
   if (!ctx) return;
   if (!ctx.created) {
     if (dialogFocusLost('dupDialog')) landOnRowButton('dupBtn', ctx.wfId);
@@ -1272,13 +1322,14 @@ async function openEditDialog(wfId) {
   } finally {
     state.wfOpening = null;
   }
-  if (failed) return;
+  if (failed) { surfaceHeldImport(); return; }
   if (!wf) {
     forgetWorkflow(wfId);
     alert('workflow not found');
     refreshWorkflows().catch(() => {});
     refreshDead(true).catch(() => {});
     refreshMetrics().catch(() => {});
+    surfaceHeldImport();
     return;
   }
   if (anyWfDialogOpen()) return;
@@ -1307,15 +1358,18 @@ async function openEditDialog(wfId) {
 // the rest, steps last: the shape creation shows.
 function orderedDefinition(def) {
   if (def === null || typeof def !== 'object' || Array.isArray(def)) return def;
-  const out = {};
+  // fromEntries, not assignment: a stored "__proto__" field must
+  // survive as data, where out[key] = value would set the
+  // prototype and silently drop it from the editor.
+  const entries = [];
   for (const key of ['version', 'trigger']) {
-    if (key in def) out[key] = def[key];
+    if (key in def) entries.push([key, def[key]]);
   }
   for (const key of Object.keys(def)) {
-    if (key !== 'version' && key !== 'trigger' && key !== 'steps') out[key] = def[key];
+    if (key !== 'version' && key !== 'trigger' && key !== 'steps') entries.push([key, def[key]]);
   }
-  if ('steps' in def) out.steps = def.steps;
-  return out;
+  if ('steps' in def) entries.push(['steps', def.steps]);
+  return Object.fromEntries(entries);
 }
 
 async function confirmEdit() {
@@ -1401,6 +1455,8 @@ async function confirmEdit() {
 async function editDialogClosed() {
   const ctx = state.editDialog;
   state.editDialog = null;
+  $('editWebhookUrl').textContent = '';
+  $('editWebhookSecret').textContent = '';
   if (!ctx) return;
   if (ctx.saved) {
     await refreshWorkflows().catch(() => {});
@@ -1438,13 +1494,14 @@ async function openDeleteDialog(wfId) {
   } finally {
     state.wfOpening = null;
   }
-  if (failed) return;
+  if (failed) { surfaceHeldImport(); return; }
   if (!wf) {
     forgetWorkflow(wfId);
     alert('workflow not found');
     refreshWorkflows().catch(() => {});
     refreshDead(true).catch(() => {});
     refreshMetrics().catch(() => {});
+    surfaceHeldImport();
     return;
   }
   if (anyWfDialogOpen()) return;
@@ -1590,6 +1647,7 @@ async function openRunDialog(wfId) {
       refreshWorkflows().catch(() => {});
       refreshDead(true).catch(() => {});
       refreshMetrics().catch(() => {});
+      surfaceHeldImport();
       return;
     }
     loadError = err.message;
@@ -3199,7 +3257,10 @@ $('runCancelBtn').addEventListener('click', () => $('runDialog').close());
 $('runDialog').addEventListener('cancel', (e) => {
   if (state.runDialog?.submitting) e.preventDefault();
 });
-$('runDialog').addEventListener('close', runDialogClosed);
+$('runDialog').addEventListener('close', async () => {
+  await runDialogClosed();
+  surfaceHeldImport();
+});
 $('rerunConfirmBtn').addEventListener('click', confirmRerun);
 $('rerunCancelBtn').addEventListener('click', () => $('rerunDialog').close());
 // Esc fires cancel before close: while a confirm is in flight it must
@@ -3208,7 +3269,10 @@ $('rerunCancelBtn').addEventListener('click', () => $('rerunDialog').close());
 $('rerunDialog').addEventListener('cancel', (e) => {
   if (state.rerunDialog?.submitting) e.preventDefault();
 });
-$('rerunDialog').addEventListener('close', rerunDialogClosed);
+$('rerunDialog').addEventListener('close', async () => {
+  await rerunDialogClosed();
+  surfaceHeldImport();
+});
 $('dupName').addEventListener('input', () => {
   if (state.dupDialog) state.dupDialog.nameEdited = true;
 });
@@ -3224,22 +3288,31 @@ $('dupDoneBtn').addEventListener('click', () => $('dupDialog').close());
 $('dupDialog').addEventListener('cancel', (e) => {
   if (state.dupDialog?.submitting) e.preventDefault();
 });
-$('dupDialog').addEventListener('close', dupDialogClosed);
+$('dupDialog').addEventListener('close', async () => {
+  await dupDialogClosed();
+  surfaceHeldImport();
+});
 $('editConfirmBtn').addEventListener('click', confirmEdit);
 $('editCancelBtn').addEventListener('click', () => $('editDialog').close());
 $('editDoneBtn').addEventListener('click', () => $('editDialog').close());
 $('editDialog').addEventListener('cancel', (e) => {
   if (state.editDialog?.submitting) e.preventDefault();
 });
-$('editDialog').addEventListener('close', editDialogClosed);
+$('editDialog').addEventListener('close', async () => {
+  await editDialogClosed();
+  surfaceHeldImport();
+});
 $('deleteConfirmBtn').addEventListener('click', confirmDelete);
 $('deleteCancelBtn').addEventListener('click', () => $('deleteDialog').close());
 $('deleteDialog').addEventListener('cancel', (e) => {
   if (state.deleteDialog?.submitting) e.preventDefault();
 });
-$('deleteDialog').addEventListener('close', deleteDialogClosed);
+$('deleteDialog').addEventListener('close', async () => {
+  await deleteDialogClosed();
+  surfaceHeldImport();
+});
 $('importBtn').addEventListener('click', () => {
-  if (anyWfDialogOpen() || state.importing) return;
+  if (anyWfDialogOpen() || state.importing || state.importHeld !== null) return;
   $('importError').textContent = '';
   // Reset first, so picking the same file again after a failure
   // still fires change.
@@ -3254,6 +3327,9 @@ $('importDialog').addEventListener('close', importDialogClosed);
 $('wfDef').value = JSON.stringify(EXAMPLE_DEF, null, 2);
 
 async function tick() {
+  // Backstop: a held import whose dialog never opened or closed
+  // surfaces here instead of stranding behind the held guard.
+  surfaceHeldImport();
   await refreshHealth();
   await refreshWorkflows().catch(() => {});
   await refreshRuns().catch(() => {});
