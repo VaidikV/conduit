@@ -148,7 +148,7 @@ fly deploy --config infra/fly/scheduler.toml
 DATABASE_URL=postgresql://conduit@localhost:5432/conduit npm test
 ```
 
-`npm test` boots the real stack (API, worker, scheduler) against a scratch Postgres database it creates and drops, then drives it over HTTP: manual and cron and webhook runs, branching, retries, waits, parallel steps, secrets, cancellation, re-runs, export and import, metrics, and operator auth. No mocks and no simulated queue, the same rule the engine was built under. The role in `DATABASE_URL` needs `CREATEDB`; the named database itself is never written to. The same suite runs in GitHub Actions on every push to main, against a Postgres 16 service container.
+`npm test` boots the real stack (API, worker, scheduler) against a scratch Postgres database it creates and drops, then drives it over HTTP: manual and cron and webhook runs, branching, retries, waits, parallel steps, secrets, cancellation, re-runs, export and import, metrics, and operator auth. No mocks and no simulated queue, the same rule the engine was built under. The role in `DATABASE_URL` needs `CREATEDB`; the named database itself is never written to. A GitHub Actions workflow running the same suite against a Postgres 16 service container is prepared and lands once the push credential can write workflow files.
 
 ## Status
 
