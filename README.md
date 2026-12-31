@@ -142,6 +142,14 @@ fly deploy --config infra/fly/worker.toml
 fly deploy --config infra/fly/scheduler.toml
 ```
 
+## Testing
+
+```sh
+DATABASE_URL=postgresql://conduit@localhost:5432/conduit npm test
+```
+
+`npm test` boots the real stack (API, worker, scheduler) against a scratch Postgres database it creates and drops, then drives it over HTTP: manual and cron and webhook runs, branching, retries, waits, parallel steps, secrets, cancellation, re-runs, export and import, metrics, and operator auth. No mocks and no simulated queue, the same rule the engine was built under. The role in `DATABASE_URL` needs `CREATEDB`; the named database itself is never written to. The same suite runs in GitHub Actions on every push to main, against a Postgres 16 service container.
+
 ## Status
 
 Public and early. Phase 1 (first workflow end to end) and Phase 2 (durability: retries, backoff, heartbeats, reaper, dead letters, scheduler safety, polling fallback) are done. Phase 3 (expressiveness and operability) is done too: all nine decisions shipped 2026-12-07 in a single-day speedrun, branching, web UI, waits, parallel steps, webhook triggers, timeouts, secrets, concurrency limits, and observability, each verified against real Postgres before it landed.
