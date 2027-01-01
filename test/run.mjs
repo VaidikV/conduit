@@ -135,7 +135,7 @@ const receiver = http.createServer((req, res) => {
     if (u.pathname === '/slow') {
       const ms = Number(u.searchParams.get('ms') ?? '5000');
       const t = setTimeout(() => send(200, { ok: true }), ms);
-      req.on('close', () => clearTimeout(t));
+      res.on('close', () => clearTimeout(t));
       return;
     }
     return send(404, {});
@@ -299,6 +299,7 @@ async function main() {
     if (migrateExit.code !== 0) throw new Error(`migrate exited ${migrateExit.code}`);
     start('api', 'src/api/index.ts', env);
     start('worker', 'src/worker/index.ts', env);
+    start('worker-2', 'src/worker/index.ts', env);
     start('scheduler', 'src/scheduler/index.ts', env);
 
     await waitFor(async () => {
@@ -417,6 +418,53 @@ async function main() {
         hits.some((h) => h.tag === 'left') && hits.some((h) => h.tag === 'right') &&
         branchSteps.length === 2 && branchSteps.every((s) => s.status === 'succeeded'),
         `${run.status} ${JSON.stringify(branchSteps.map((s) => s.status))}`);
+    }
+
+    // A join poll with two workers must requeue the parent job, never
+    // the still-running branch job that shares its runId. Guessing the
+    // newest running job for the run requeued the branch, fired it
+    // again, and dead-lettered the parent through lease expiry.
+    {
+      const wf = await makeWorkflow('test-parallel-slow', manual([{
+        id: 'fan',
+        type: 'parallel',
+        config: { branches: [{ steps: [{ id: 'slow', type: 'http_request', config: { method: 'GET', url: `${receiverBase}/slow?ms=12000&tag=join-slow`, timeoutSeconds: 60, timeoutMs: 60000 } }] }] },
+      }]));
+      const { data } = await api(`/workflows/${wf.id}/run`, { method: 'POST', body: '{}' });
+      const jobsFor = async () => (await pool.query(
+        `SELECT kind, status, claimed_by, attempts FROM jobs
+         WHERE payload->>'runId' = $1 ORDER BY created_at`,
+        [data.runId],
+      )).rows;
+      const branchRunning = await waitFor(async () => {
+        const branch = (await jobsFor()).find((j) => j.kind === 'branch_run');
+        return branch?.status === 'running' ? branch : null;
+      }, 'slow branch to run');
+      await pool.query(
+        `UPDATE jobs SET run_at = now()
+         WHERE kind = 'workflow_run' AND status = 'queued' AND payload->>'runId' = $1`,
+        [data.runId],
+      );
+      await pool.query(`SELECT pg_notify('jobs', 'default')`);
+      await waitFor(async () => {
+        const parent = (await jobsFor()).find((j) => j.kind === 'workflow_run');
+        return parent && parent.attempts >= 2 ? parent : null;
+      }, 'parent join poll');
+      await sleep(1500);
+      const jobs = await jobsFor();
+      const branch = jobs.find((j) => j.kind === 'branch_run');
+      const parent = jobs.find((j) => j.kind === 'workflow_run');
+      check('join poll requeues the parent, not the running branch',
+        branch.status === 'running' && branch.claimed_by === branchRunning.claimed_by &&
+        parent.status === 'queued',
+        `branch=${branch.status} parent=${parent.status}`);
+      const run = await waitFor(async () => {
+        const { data: r } = await api(`/runs/${data.runId}`);
+        return ['succeeded', 'failed', 'cancelled'].includes(r.status) ? r : null;
+      }, 'slow parallel run to finish', 60000);
+      check('slow parallel run succeeds, branch fired exactly once',
+        run.status === 'succeeded' && hits.filter((h) => h.tag === 'join-slow').length === 1,
+        `status=${run.status} hits=${hits.filter((h) => h.tag === 'join-slow').length} steps=${JSON.stringify(run.steps?.map((x) => [x.step_id, x.status, x.error]))}`);
     }
 
     // Webhook trigger: bearer, HMAC, wrong secret, event dedupe.

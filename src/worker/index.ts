@@ -23,6 +23,7 @@ let draining = false;
 async function execute(
   kind: string,
   payload: Record<string, unknown>,
+  jobId: string,
 ): Promise<RunOutcome | undefined> {
   if (kind === 'workflow_run') {
     const runId = payloadRunId(payload);
@@ -30,7 +31,7 @@ async function execute(
       throw new Error('workflow_run job has a missing or malformed payload.runId');
     }
     console.log(`[${workerId}] executing run ${runId}`);
-    return executeRun(runId);
+    return executeRun(runId, { jobId, workerId });
   }
   if (kind === 'branch_run') {
     const runId = payloadRunId(payload);
@@ -50,7 +51,7 @@ async function execute(
     console.log(
       `[${workerId}] executing branch ${branchIndex} of step "${stepId}" (run ${runId})`,
     );
-    return executeBranch({ runId, stepIndex, stepId, branchIndex, steps });
+    return executeBranch({ runId, stepIndex, stepId, branchIndex, steps, executingJob: { jobId, workerId } });
   }
   throw new Error(`unknown job kind: ${kind}`);
 }
@@ -91,7 +92,7 @@ async function drain(): Promise<void> {
         );
       }, HEARTBEAT_INTERVAL_MS);
       try {
-        const outcome = await execute(job.kind, job.payload);
+        const outcome = await execute(job.kind, job.payload, job.id);
         if (outcome?.kind === 'waiting') {
           // The executor requeued this job with a future run_at: the run
           // is paused, not done. Do not finish the job; the queue's poll

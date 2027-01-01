@@ -1103,7 +1103,15 @@ export function evaluateCondition(
  * requeueing the parent job a few seconds out between checks, until every
  * branch has counted itself in or one has failed.
  */
-export async function executeRun(runId: string): Promise<RunOutcome> {
+export interface ExecutingJob {
+  jobId: string;
+  workerId: string;
+}
+
+export async function executeRun(
+  runId: string,
+  executingJob?: ExecutingJob,
+): Promise<RunOutcome> {
   const { rows } = await pool.query(
     `SELECT r.id, r.status, r.deadline_at, r.workflow_id, r.started_at, r.input, w.definition
      FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
@@ -1140,6 +1148,7 @@ export async function executeRun(runId: string): Promise<RunOutcome> {
       rows[0].deadline_at as string | null,
       cancellation,
       rows[0].input as unknown,
+      executingJob,
     );
   } catch (err) {
     // Cancellation is not a failure: cancelRun already recorded the run
@@ -1193,6 +1202,7 @@ async function executeRunBody(
   initialDeadlineAt: string | null,
   cancellation: Cancellation,
   runInput: unknown,
+  executingJob?: ExecutingJob,
 ): Promise<RunOutcome> {
   validateDefinition(def, { allowReservedStepIds: true });
 
@@ -1306,7 +1316,7 @@ async function executeRunBody(
       const parallelStarted = Date.now();
       let outcome: RunOutcome | 'skipped' | null;
       try {
-        outcome = await runParallelStep(runId, i, step, outputs, skippedSteps, runDeadline, cancellation, secrets, workflowId, runInput);
+        outcome = await runParallelStep(runId, i, step, outputs, skippedSteps, runDeadline, cancellation, secrets, workflowId, runInput, executingJob);
       } catch (err) {
         if (err instanceof RunCancelledError) throw err;
         if (err instanceof StepTimeoutError && (await isRunCancelled(runId))) {
@@ -1335,7 +1345,7 @@ async function executeRunBody(
       });
       continue;
     }
-    const outcome = await executeOneStep(runId, step, i, outputs, skippedSteps, false, runDeadline, secrets, workflowId, cancellation, runInput);
+    const outcome = await executeOneStep(runId, step, i, outputs, skippedSteps, false, runDeadline, secrets, workflowId, cancellation, runInput, executingJob);
     if (outcome !== 'done' && outcome !== 'skipped') return outcome;
   }
 
@@ -1373,6 +1383,7 @@ async function executeOneStep(
   workflowId: string,
   cancellation: Cancellation,
   runInput: unknown,
+  executingJob?: ExecutingJob,
 ): Promise<'done' | 'skipped' | RunOutcome> {
   if (cancellation.cancelled()) throw new RunCancelledError(runId);
   await throwIfRunCancelled(runId);
@@ -1447,7 +1458,7 @@ async function executeOneStep(
   if (step.type === 'wait') {
     let outcome: RunOutcome | null;
     try {
-      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, skippedSteps, deadline, deadlineLabel, isBranch, cancellation, secrets, runInput);
+      outcome = await runWaitStep(runId, ledgerIndex, step, outputs, skippedSteps, deadline, deadlineLabel, isBranch, cancellation, secrets, runInput, executingJob);
     } catch (err) {
       if (err instanceof RunCancelledError) throw err;
       if (err instanceof StepTimeoutError && (await isRunCancelled(runId))) {
@@ -1674,17 +1685,38 @@ async function executeOneStep(
 }
 
 /**
- * Requeue the live job currently executing this run (if any) with a future
- * run_at. Used by wait steps and by the parallel join poll. Returns false
- * when no live job exists, which is how the caller knows to fall back.
+ * Requeue the job executing this code with a future run_at. Used by wait
+ * steps and by the parallel join poll. The worker passes its job identity
+ * through, and that exact row, still owned by that worker, is the one
+ * requeued. Guessing by runId is wrong with more than one worker: branch
+ * jobs carry the same runId as the parent and are newer, so a join poll
+ * requeued the still-running branch instead of the parent, the branch
+ * fired again, and the parent lease expired until the run dead-lettered.
+ * The guess remains only for direct calls with no job identity, which
+ * production never makes. Returns false when no live job was requeued.
  * Takes an optional client so the requeue can join the caller's transaction.
  */
 async function requeueJobForRun(
   runId: string,
   runAt: Date,
   client?: PoolClient,
+  executingJob?: ExecutingJob,
 ): Promise<boolean> {
   const c = client ?? pool;
+  if (executingJob !== undefined) {
+    const { rowCount } = await c.query(
+      `UPDATE jobs
+       SET status = 'queued',
+           claimed_by = NULL,
+           claimed_at = NULL,
+           lease_expires_at = NULL,
+           run_at = $2,
+           updated_at = now()
+       WHERE id = $1 AND claimed_by = $3 AND status IN ('claimed', 'running')`,
+      [executingJob.jobId, runAt, executingJob.workerId],
+    );
+    return (rowCount ?? 0) > 0;
+  }
   const { rowCount } = await c.query(
     `UPDATE jobs
      SET status = 'queued',
@@ -1731,6 +1763,7 @@ async function runParallelStep(
   secrets: Map<string, string>,
   workflowId: string,
   runInput: unknown,
+  executingJob?: ExecutingJob,
 ): Promise<RunOutcome | 'skipped' | null> {
   if (cancellation.cancelled()) throw new RunCancelledError(runId);
   await throwIfRunCancelled(runId);
@@ -1904,7 +1937,7 @@ async function runParallelStep(
           ],
         );
       }
-      await requeueJobForRun(runId, resumeAt, client);
+      await requeueJobForRun(runId, resumeAt, client, executingJob);
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -1920,7 +1953,7 @@ async function runParallelStep(
   if (join.status === 'cancelled') throw new RunCancelledError(runId);
   if (join.status === 'waiting') {
     const resumeAt = new Date(Date.now() + JOIN_POLL_SECONDS * 1000);
-    await requeueJobForRun(runId, resumeAt);
+    await requeueJobForRun(runId, resumeAt, undefined, executingJob);
     return { kind: 'waiting', resumeAt };
   }
   if (join.status === 'succeeded') {
@@ -1969,6 +2002,7 @@ export async function executeBranch(opts: {
   stepId: string;
   branchIndex: number;
   steps: StepDefinition[];
+  executingJob?: ExecutingJob;
 }): Promise<RunOutcome> {
   const { runId, stepIndex, branchIndex, steps } = opts;
   const outputs = new Map<string, unknown>();
@@ -2017,6 +2051,7 @@ export async function executeBranch(opts: {
         workflowId,
         cancellation,
         drows[0]?.input as unknown,
+        opts.executingJob,
       );
       if (outcome !== 'done' && outcome !== 'skipped') {
         return cancellation.cancelled() ? { kind: 'cancelled' } : outcome;
@@ -2114,6 +2149,7 @@ async function runWaitStep(
   cancellation: Cancellation,
   secrets: Map<string, string>,
   runInput: unknown,
+  executingJob?: ExecutingJob,
 ): Promise<RunOutcome | null> {
   const seconds = (step.config as unknown as WaitConfig).seconds;
   const resumeAt = new Date(Date.now() + seconds * 1000);
@@ -2192,12 +2228,19 @@ async function runWaitStep(
     throw new StepTimeoutError(message);
   }
 
-  const { rows: jrows } = await pool.query(
-    `SELECT id FROM jobs
-     WHERE payload->>'runId' = $1 AND status IN ('claimed', 'running')
-     ORDER BY created_at DESC LIMIT 1`,
-    [runId],
-  );
+  const { rows: jrows } =
+    executingJob !== undefined
+      ? await pool.query(
+          `SELECT id FROM jobs
+           WHERE id = $1 AND claimed_by = $2 AND status IN ('claimed', 'running')`,
+          [executingJob.jobId, executingJob.workerId],
+        )
+      : await pool.query(
+          `SELECT id FROM jobs
+           WHERE payload->>'runId' = $1 AND status IN ('claimed', 'running')
+           ORDER BY created_at DESC LIMIT 1`,
+          [runId],
+        );
   if (jrows.length === 0) {
     // No live job: sleep in-process, then record the step succeeded. The
     // sleep still aborts on cancel, so the caller is not held hostage.
@@ -2252,7 +2295,7 @@ async function runWaitStep(
       await client.query('ROLLBACK');
       return null;
     }
-    await requeueJobForRun(runId, resumeAt, client);
+    await requeueJobForRun(runId, resumeAt, client, executingJob);
     await client.query('COMMIT');
     return { kind: 'waiting', resumeAt };
   } catch (err) {
